@@ -1,0 +1,86 @@
+{
+  "schema": "pycartcaas.core3d.case.v1",
+  "case": "rotor_ns",
+  "preset": "smoke",
+  "config": {
+    "nx": 24,
+    "ny": 24,
+    "nz": 24,
+    "length_x": 6.0,
+    "length_y": 6.0,
+    "length_z": 6.0,
+    "origin": null,
+    "gamma": 1.4,
+    "mach": 0.0,
+    "freestream_velocity": [
+      0.0,
+      0.0,
+      0.04
+    ],
+    "ns_flag": 1,
+    "reynolds": 200.0,
+    "reference_velocity": 0.24,
+    "reference_length": 0.45,
+    "prandtl": 0.7,
+    "viscosity_law": "sutherland",
+    "temperature_ref": 288.0,
+    "sutherland_temperature": 124.0,
+    "cfl": 0.4,
+    "dt_max": null,
+    "periodic_axes": [],
+    "sponge_cells": 4,
+    "sponge_strength": 20.0,
+    "filter_sigma": 0.01,
+    "backend": "numpy",
+    "device": "cpu",
+    "compile_rhs": false,
+    "total_steps": 100
+  },
+  "geometry": {
+    "type": "rotor",
+    "blades": 3,
+    "root_radius": 0.2,
+    "tip_radius": 1.0,
+    "chord": 0.45,
+    "pitch_degrees": 20.0,
+    "camber": 0.025
+  },
+  "surface_edge": 0.2875,
+  "omega": [
+    0.0,
+    0.0,
+    0.24
+  ],
+  "end_time": 2.5,
+  "filter_reference_dt": 0.017979402796156726,
+  "sample_every": 2,
+  "probe_points": [
+    [
+      -1.6,
+      0.0,
+      0.2
+    ],
+    [
+      1.6,
+      0.0,
+      0.2
+    ],
+    [
+      0.0,
+      1.6,
+      0.2
+    ],
+    [
+      0.0,
+      0.0,
+      1.6
+    ],
+    [
+      0.0,
+      0.0,
+      -1.6
+    ]
+  ],
+  "seed_wake": false,
+  "purpose": "workflow verification"
+}

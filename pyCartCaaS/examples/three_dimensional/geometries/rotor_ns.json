@@ -1,0 +1,9 @@
+{
+  "type": "rotor",
+  "blades": 3,
+  "root_radius": 0.2,
+  "tip_radius": 1.0,
+  "chord": 0.45,
+  "pitch_degrees": 20.0,
+  "camber": 0.025
+}

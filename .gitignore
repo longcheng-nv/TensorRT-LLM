@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+
+# Simulation products (checkpoints, frames, reports) are never committed
+output/
+**/output/
+
+# Locally built native helpers
+*.so
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/

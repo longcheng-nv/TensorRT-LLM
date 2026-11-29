@@ -1,0 +1,102 @@
+{
+  "schema": "pycartcaas.core3d.case.v1",
+  "case": "sphere_ns",
+  "preset": "sphere_re800_production",
+  "config": {
+    "nx": 200,
+    "ny": 120,
+    "nz": 120,
+    "length_x": 10.0,
+    "length_y": 6.0,
+    "length_z": 6.0,
+    "origin": [
+      -3.0,
+      -3.0,
+      -3.0
+    ],
+    "gamma": 1.4,
+    "mach": 0.3,
+    "freestream_velocity": [
+      0.3,
+      0.0,
+      0.0
+    ],
+    "ns_flag": 1,
+    "reynolds": 800.0,
+    "reference_velocity": 0.3,
+    "reference_length": 1.0,
+    "prandtl": 0.7,
+    "viscosity_law": "sutherland",
+    "temperature_ref": 288.0,
+    "sutherland_temperature": 124.0,
+    "cfl": 0.6,
+    "dt_max": null,
+    "periodic_axes": [],
+    "sponge_cells": 18,
+    "sponge_strength": 20.0,
+    "filter_sigma": 0.003,
+    "backend": "torch",
+    "device": "cuda:0",
+    "compile_rhs": true,
+    "total_steps": 100,
+    "viscous_scheme": "direct_laplacian",
+    "dc_filter_enabled": true,
+    "dc_filter_threshold": 1e-05,
+    "dc_filter_scale": 1.0
+  },
+  "geometry": {
+    "type": "sphere",
+    "radius": 0.5,
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "mesher": "fibonacci"
+  },
+  "surface_edge": 0.0575,
+  "omega": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "end_time": 200.0,
+  "sample_every": 10,
+  "probe_points": [
+    [
+      -1.6,
+      0.0,
+      0.2
+    ],
+    [
+      2.5,
+      0.0,
+      0.2
+    ],
+    [
+      0.0,
+      1.8,
+      0.2
+    ],
+    [
+      0.0,
+      0.0,
+      1.8
+    ],
+    [
+      0.0,
+      0.0,
+      -1.8
+    ]
+  ],
+  "seed_wake": true,
+  "purpose": "Full compressible Re800/Ma0.3 sphere numerical configuration with explicit exact-density immersed boundary, physical direct viscous Laplacian, pressure-sensor ADCF and strong sponge. Grid/time/domain convergence and acoustic-purity validation remain separate.",
+  "initial_condition": "stokes_sphere",
+  "seed_relative_amplitude": 0.01,
+  "checkpoint_every": 1000,
+  "ib_linear_solver": "direct",
+  "ib_distribution_flag": 3,
+  "ib_density_mode": "exact",
+  "filter_reference_dt": 0.005,
+  "initialization_notice": "Direct run starts Re800 at t=0 from the analytic Stokes field. The published final_sphere dataset instead initializes at absolute t=41.81133901439508 from a Re500 flow, then switches to these Re800 numerical settings with one localized 1% initial perturbation. Use prepare_sphere_branch.py plus the archived source checkpoint to reproduce that branch."
+}

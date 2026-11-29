@@ -1,0 +1,4 @@
+# Optional CuTe DSL kernels of the distributed 3-D path (energy_kernel_backend / dc_filter_backend /
+# filter_backend = "cute_dsl"); needs a CUDA GPU. See docs/PERFORMANCE_OPTIONS_3D.md.
+-r requirements-3d-root-gpu.txt
+nvidia-cutlass-dsl>=4.6

@@ -1,0 +1,183 @@
+{
+  "schema": "pycartcaas.core3d.case.v1",
+  "case": "car_ns",
+  "preset": "multigpu_4x_t50",
+  "config": {
+    "nx": 512,
+    "ny": 384,
+    "nz": 384,
+    "length_x": 8.0,
+    "length_y": 6.0,
+    "length_z": 6.0,
+    "origin": null,
+    "gamma": 1.4,
+    "mach": 0.2,
+    "freestream_velocity": [
+      0.2,
+      0.0,
+      0.0
+    ],
+    "ns_flag": 1,
+    "reynolds": 200.0,
+    "reference_velocity": 0.2,
+    "reference_length": 2.0,
+    "prandtl": 0.7,
+    "viscosity_law": "sutherland",
+    "viscous_scheme": "direct_laplacian",
+    "temperature_ref": 288.0,
+    "sutherland_temperature": 124.0,
+    "cfl": 0.6,
+    "dt_max": null,
+    "periodic_axes": [],
+    "sponge_cells": 56,
+    "sponge_strength": 20.0,
+    "filter_sigma": 0.01,
+    "dc_filter_enabled": true,
+    "dc_filter_threshold": 1e-05,
+    "dc_filter_scale": 1.0,
+    "backend": "torch",
+    "device": "cuda:0",
+    "compile_rhs": true,
+    "total_steps": 100
+  },
+  "geometry": {
+    "type": "car",
+    "length": 2.0,
+    "width": 0.85,
+    "height": 0.75
+  },
+  "surface_edge": 0.01796875,
+  "omega": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "end_time": 50.0,
+  "filter_reference_dt": 0.0060291812371879895,
+  "sample_every": 20,
+  "probe_points": [
+    [
+      -1.6,
+      0.0,
+      0.2
+    ],
+    [
+      1.6,
+      0.0,
+      0.2
+    ],
+    [
+      0.0,
+      1.6,
+      0.2
+    ],
+    [
+      0.0,
+      0.0,
+      1.6
+    ],
+    [
+      0.0,
+      0.0,
+      -1.6
+    ]
+  ],
+  "seed_wake": true,
+  "purpose": "Fresh t=0 to t=50 run on a grid refined fourfold in each physical direction; all baseline PDE, viscosity, farfield/sponge physical thickness and IB constraints retained. Three pressure/velocity planes and true volumetric-vortex animation are required.",
+  "ib_density_mode": "exact",
+  "ib_distribution_flag": 3,
+  "checkpoint_every": 2000,
+  "ib_linear_solver": "direct",
+  "initialization_notice": "Fresh initial condition at t=0 on this refined grid. No coarse checkpoint is silently interpolated. Reproducing a mature branch requires an explicit verified regridding workflow.",
+  "distributed": {
+    "world_size": 8,
+    "axis": "z",
+    "halo_width": 6,
+    "surface_strategy": "root_sparse_exact",
+    "checkpoint_layout": "rank_sharded",
+    "device_mapping": "Runner replaces config.device from LOCAL_RANK; do not place every rank on cuda:0."
+  },
+  "resource_planning": {
+    "baseline_spacing_xyz": [
+      0.0625,
+      0.0625,
+      0.0625
+    ],
+    "refinement": {
+      "spacing_refinement": 4,
+      "volume_cells_ratio": 64,
+      "surface_markers_asymptotic_ratio": 16,
+      "steps_same_time_acoustic_ratio": 4,
+      "steps_same_time_viscous_ratio": 16,
+      "fluid_cell_updates_same_time_acoustic_ratio": 256,
+      "fluid_cell_updates_same_time_viscous_ratio": 1024,
+      "interpretation": "Same physical duration; acoustic dt scales as h, viscous dt as h^2. Not a measured wall-time/speedup estimate. Root sparse factorization and communication add costs."
+    },
+    "profile": "t50_long",
+    "duration_is_acceptance_evidence": false,
+    "background_filter_reference_dt_preserved": 0.0060291812371879895,
+    "adcf_note": "ADCF remains configured per RK projection; background filter time scaling does not rescale ADCF. Refined dt changes its application cadence."
+  },
+  "source_baseline": {
+    "path": "examples/three_dimensional/configs/car_full.json",
+    "sha256": "567dc66cc29c5c0d421ee450fda8896e599c3733426d0b8916cca7def9f59211",
+    "refinement_each_axis": 4,
+    "parameter_changes": {
+      "nx_ny_nz": "each multiplied by 4",
+      "sponge_cells": "multiplied by 4 to preserve physical sponge thickness",
+      "surface_edge": "divided by 4 to preserve surface/fluid spacing ratio",
+      "end_time": 50.0,
+      "compile_rhs": true
+    },
+    "preserved": [
+      "domain",
+      "origin",
+      "gamma",
+      "reynolds",
+      "mach",
+      "freestream_velocity",
+      "reference_length",
+      "reference_velocity",
+      "viscous_scheme",
+      "viscosity_law",
+      "prandtl",
+      "dc_filter_threshold",
+      "dc_filter_scale",
+      "filter_sigma",
+      "filter_reference_dt",
+      "ib_distribution_flag",
+      "ib_density_mode"
+    ]
+  },
+  "output_requirements": {
+    "pressure_xyz_planes": true,
+    "velocity_xyz_planes": true,
+    "vortex_isosurface_from_true_3d_volume": true,
+    "physical_frame_interval": 0.5,
+    "physical_end_time": 50.0,
+    "checkpoint_physical_interval": 5.0,
+    "checkpoint_layout": "rank_owned_chunks",
+    "initialization": "fresh baseline analytic state, no interpolation from an old mesh",
+    "checkpoint_retention": "All scheduled 5-unit checkpoints at t5,10,...,50 are retained. No rolling deletion or milestone-only retention is implemented."
+  },
+  "capture_mode": "long3d",
+  "animation_interval": 0.5,
+  "visualization_max_axis": 320,
+  "vortex_max_axis": 128,
+  "vortex_bounds": [
+    [
+      -1.3,
+      3.0
+    ],
+    [
+      -1.4,
+      1.4
+    ],
+    [
+      -1.4,
+      1.4
+    ]
+  ],
+  "vortex_isovalue": 0.0010000000000000002,
+  "checkpoint_interval": 5.0
+}

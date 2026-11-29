@@ -1,0 +1,6 @@
+# CPU reference, meshing, harness and plots. PyTorch is optional for CUDA.
+numpy>=1.24
+# The influence solver uses the rtol/atol CG API (SciPy 1.14+).
+scipy>=1.14
+matplotlib>=3.7
+pytest>=7

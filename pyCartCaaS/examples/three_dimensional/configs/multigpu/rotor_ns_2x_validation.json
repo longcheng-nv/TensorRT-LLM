@@ -1,0 +1,131 @@
+{
+  "schema": "pycartcaas.core3d.case.v1",
+  "case": "rotor_ns",
+  "preset": "multigpu_validation_2x",
+  "config": {
+    "nx": 128,
+    "ny": 96,
+    "nz": 96,
+    "length_x": 8.0,
+    "length_y": 6.0,
+    "length_z": 6.0,
+    "origin": null,
+    "gamma": 1.4,
+    "mach": 0.0,
+    "freestream_velocity": [
+      0.0,
+      0.0,
+      0.04
+    ],
+    "ns_flag": 1,
+    "reynolds": 200.0,
+    "reference_velocity": 0.24,
+    "reference_length": 0.45,
+    "prandtl": 0.7,
+    "viscosity_law": "sutherland",
+    "viscous_scheme": "direct_laplacian",
+    "temperature_ref": 288.0,
+    "sutherland_temperature": 124.0,
+    "cfl": 0.6,
+    "dt_max": null,
+    "periodic_axes": [],
+    "sponge_cells": 14,
+    "sponge_strength": 20.0,
+    "filter_sigma": 0.01,
+    "dc_filter_enabled": true,
+    "dc_filter_threshold": 1e-05,
+    "dc_filter_scale": 1.0,
+    "backend": "torch",
+    "device": "cuda:0",
+    "compile_rhs": false,
+    "total_steps": 100
+  },
+  "geometry": {
+    "type": "rotor",
+    "blades": 3,
+    "root_radius": 0.2,
+    "tip_radius": 1.0,
+    "chord": 0.45,
+    "pitch_degrees": 20.0,
+    "camber": 0.025
+  },
+  "surface_edge": 0.071875,
+  "omega": [
+    0.0,
+    0.0,
+    0.24
+  ],
+  "end_time": 5.0,
+  "filter_reference_dt": 0.011203628182950768,
+  "sample_every": 20,
+  "probe_points": [
+    [
+      -1.6,
+      0.0,
+      0.2
+    ],
+    [
+      1.6,
+      0.0,
+      0.2
+    ],
+    [
+      0.0,
+      1.6,
+      0.2
+    ],
+    [
+      0.0,
+      0.0,
+      1.6
+    ],
+    [
+      0.0,
+      0.0,
+      -1.6
+    ]
+  ],
+  "seed_wake": false,
+  "purpose": "Short refined-grid distributed workflow/animation verification; no statistical or acoustic-convergence claim.",
+  "ib_density_mode": "exact",
+  "checkpoint_every": 2000,
+  "ib_distribution_flag": 3,
+  "ib_linear_solver": "direct",
+  "initialization_notice": "Fresh initial condition at t=0 on this refined grid. No coarse checkpoint is silently interpolated. Reproducing a mature branch requires an explicit verified regridding workflow.",
+  "distributed": {
+    "world_size": 8,
+    "axis": "z",
+    "halo_width": 6,
+    "surface_strategy": "root_sparse_exact",
+    "checkpoint_layout": "rank_sharded",
+    "device_mapping": "Runner replaces config.device from LOCAL_RANK; do not place every rank on cuda:0."
+  },
+  "resource_planning": {
+    "baseline_spacing_xyz": [
+      0.125,
+      0.125,
+      0.125
+    ],
+    "refinement": {
+      "spacing_refinement": 2,
+      "volume_cells_ratio": 8,
+      "surface_markers_asymptotic_ratio": 4,
+      "steps_same_time_acoustic_ratio": 2,
+      "steps_same_time_viscous_ratio": 4,
+      "fluid_cell_updates_same_time_acoustic_ratio": 16,
+      "fluid_cell_updates_same_time_viscous_ratio": 32,
+      "interpretation": "Same physical duration; acoustic dt scales as h, viscous dt as h^2. Not a measured wall-time/speedup estimate. Root sparse factorization and communication add costs."
+    },
+    "profile": "validation",
+    "duration_is_acceptance_evidence": false,
+    "background_filter_reference_dt_preserved": 0.011203628182950768,
+    "adcf_note": "ADCF remains configured per RK projection; background filter time scaling does not rescale ADCF. Refined dt changes its application cadence.",
+    "explicit_numerical_changes_from_baseline": {
+      "ib_distribution_flag": {
+        "baseline": 105,
+        "refined": 3,
+        "reason": "Compact kernel selected explicitly for the distributed sparse-root path; comparisons to the old kernel are not a grid-only study."
+      }
+    }
+  }
+}

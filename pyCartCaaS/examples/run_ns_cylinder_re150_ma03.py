@@ -1,0 +1,435 @@
+"""Viscous N-S flow over a stationary cylinder: Ma = 0.3, Re = 150 (Karman street).
+
+Strict Core2D path (``ns_flag=1`` viscous branch + no-slip IB) on an
+asymmetric stretched Cartesian mesh:
+
+* Domain ``[-10, 10] x [-10, 10]`` (plus 24 PML cells at the edge spacing).
+* Uniform block ``[-1, 2] x [-1, 1]`` at ``dx = 0.01`` (100 cells across D=1);
+  geometric stretching with ratio 1.01 outside the block.
+* ``CFL = 0.8``, LDDRK 5/6 alternation, filter every 2 steps with sigma
+  0.5 -> 0.3 ramp (T0=2).
+* Smooth compressible potential-flow start with isentropic pressure.
+* No artificial perturbation seeding by default (``--seed`` applies the
+  three alternating-sign near-wake v-blobs at ``t = 30, 30 + T/2, 30 + T``).
+  Seeding can be needed because the DRP/LDDRK schemes are clean enough that
+  shedding may not self-start.
+* Default numerical options: sub-stage coupled IB forcing, no IB heat source,
+  inviscid PML frame, metric-consistent (Q/J) filter, no interior solid damping.
+
+The asymmetric uniform block cannot be produced by the symmetric segmented
+mesh generator (``get_mesh_size_2d``), so the axes are built here and injected
+through ``Solver2D.initialize(mesh=...)``. All numerics consume the mesh via
+the metric terms (``xi_x``/``eta_y``/``jacobian``); ``delta_override`` states
+the computational-space spacing (= ``DX``).
+
+Options: ``--resume`` (continue from ``checkpoint.npz``; the interior-damping
+setting must match the checkpoint), ``--seed``, and the single-factor switches
+``--heated-wall`` (Dirichlet wall temperature T_w = 1.1 T_inf),
+``--no-coupled`` (once-per-step IB forcing), ``--damping`` (interior solid
+damping), ``--no-visc-pml-mask`` (viscous fluxes also inside the PML) and
+``--jq-filter`` (filter J*Q instead of Q/J); ``--no-damping`` states the
+default explicitly. ``--total-time``, ``--steps`` (smoke tests),
+``--checkpoint-every``, ``--stage-kernel``, ``--backend``, ``--device`` and
+``--output`` control the run.
+
+Outputs (default ``output/ns_cylinder_re150_ma03/``):
+* ``pressure_fields/pressure_step_*.npy``  physical-region p (float32)
+* ``velocity_fields/vmag_step_*.npy``      physical-region |u| (float32)
+* ``mesh_axes.npz``                        physical-region x/y node coordinates
+* ``frame_times.npz``                      (frame_index, iteration, time) of every
+                                           captured frame (the final
+                                           ``step == total_steps`` frame may be
+                                           off the ``save_every`` grid)
+* ``history.npz``                          per-step cl/cd/time (+ cl_ib/cd_ib and
+                                           cl_damp/cd_damp parts and the run's
+                                           numerical switches)
+* ``diagnostics.npy``                      per-frame diagnostics dicts (rewritten at
+                                           every checkpoint, reloaded on --resume)
+* ``checkpoint.npz``                       latest restart state
+
+Run (the torch/CUDA backend is validated point-wise against NumPy):
+    python examples/run_ns_cylinder_re150_ma03.py --backend torch --device cuda
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time as walltime
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "output" / ".matplotlib"))
+
+from pycartcaas.core2d import CaseConfig2D, Solver2D
+from pycartcaas.core2d.mesh import Mesh2D, build_block_stretched_axis, transform_coordinate_2d
+from pycartcaas.core2d.initial_fields import potential_flow_start, seed_wake_blob
+from pycartcaas.core2d.fluxes import update_conservative_variables
+
+OUTPUT_DIR = ROOT / "output" / "ns_cylinder_re150_ma03"
+
+DX = 0.01
+RATIO = 1.01
+NPML = 24
+MACH = 0.3
+REYNOLDS = 150.0
+CFL = 0.8
+TOTAL_TIME = 150.0
+FRAME_DT = 0.25
+# Expected shedding period T = D / (St * U) with St ~ 0.18, U = Ma = 0.3.
+SHED_PERIOD = 1.0 / (0.18 * MACH)
+SEED_TIMES_SIGNS = ((30.0, +1.0), (30.0 + SHED_PERIOD / 2.0, -1.0), (30.0 + SHED_PERIOD, +1.0))
+SEED_AMPLITUDE = 0.02
+SEED_CENTER = (0.8, 0.0)
+SEED_WIDTH = 0.3
+
+# Default numerical options (CLI-switchable): sub-stage coupled IB forcing
+# (coupled_flag=1), no IB heat source (ib_heat_flag=0; --heated-wall gives a
+# 10%-heated isothermal wall), inviscid PML frame (viscous_pml_mask),
+# metric-consistent filter. Interior solid damping is off by default, as in
+# the thesis, which leaves the fictitious fluid inside the body to the
+# governing equations (the N-S interior velocity stays near zero);
+# --damping switches it on.
+COUPLED_FLAG = 1
+SOLID_DAMPING_FLAG = 0
+IB_HEAT_FLAG = 0
+VISCOUS_PML_MASK = True
+FILTER_METRIC_CONSISTENT = True
+STAGE_KERNEL = "auto"
+
+
+def build_axis(uni_lo: float, uni_hi: float, dom_lo: float, dom_hi: float,
+               dx: float, ratio: float, npml: int) -> np.ndarray:
+    """Uniform block + geometric stretch + constant-spacing PML extension.
+
+    Delegates to ``mesh.build_block_stretched_axis``, which starts the stretch
+    from the last generated node of the block and asserts the continuity of
+    consecutive spacing ratios (restarting the stretch from the nominal block
+    edge after rounding the block cell count would leave a one-cell 34%/-24%
+    spacing dislocation, e.g. at y=+2 in the Re=1000 mesh, and a dx/3
+    asymmetry about y=0).
+    """
+
+    x, _info = build_block_stretched_axis(uni_lo, uni_hi, dom_lo, dom_hi, dx, ratio, npml)
+    return x
+
+
+def build_case(backend: str, device: str, total_time: float) -> tuple[CaseConfig2D, Mesh2D, np.ndarray, np.ndarray]:
+    x = build_axis(-1.0, 2.0, -10.0, 10.0, DX, RATIO, NPML)
+    y = build_axis(-1.0, 1.0, -10.0, 10.0, DX, RATIO, NPML)
+    jacobian, xi_x, eta_y = transform_coordinate_2d(x, y, DX)
+    mesh = Mesh2D(
+        x=x, y=y,
+        delta_x=np.gradient(x), delta_y=np.gradient(y),
+        jacobian=jacobian, xi_x=xi_x, eta_y=eta_y,
+    )
+    nx, ny = x.size, y.size
+    cylinder_points = round(2.0 * np.pi * 0.5 / DX)  # boundary spacing ds ~ dx
+    config = CaseConfig2D(
+        nx=nx,
+        ny=ny,
+        npml=NPML,
+        # The injected mesh owns the geometry; delta_override states the
+        # computational-space spacing directly.
+        delta_override=DX,
+        mesh_mode="uniform",
+        cfl=CFL,
+        mach=MACH,
+        gamma=1.4,
+        ns_flag=1,
+        reynolds=REYNOLDS,
+        total_steps=int(round(total_time / (CFL * DX / (1.0 + MACH)))),
+        save_every=max(1, int(round(FRAME_DT / (CFL * DX / (1.0 + MACH))))),
+        cylinder_radius=0.5,
+        cylinder_points=cylinder_points,
+        source_flag=0,
+        perturbation_flag=0,
+        body_moving_flag=0,
+        coupled_flag=COUPLED_FLAG,
+        solid_damping_flag=SOLID_DAMPING_FLAG,
+        ib_heat_flag=IB_HEAT_FLAG,
+        viscous_pml_mask=VISCOUS_PML_MASK,
+        filter_metric_consistent=FILTER_METRIC_CONSISTENT,
+        stage_kernel=STAGE_KERNEL,
+        filter_enabled=True,
+        filter_interval=2,
+        filter_stencil_flag=2,
+        filter_sigma=0.5,
+        filter_start_time=2.0,
+        sigma0=20.0,
+        total_time=total_time,
+        backend=backend,
+        device=device,
+        gif_fps=15,
+    )
+    return config, mesh, x, y
+
+
+def initialize_potential_flow(solver: Solver2D, x_host: np.ndarray, y_host: np.ndarray) -> None:
+    """Smooth start (compressible potential-flow formulas) with the isentropic
+    pressure p = p_inlet*rho**gamma; see ``core2d.initial_fields``."""
+
+    potential_flow_start(solver)
+
+
+def seed_wake(solver: Solver2D, x_host: np.ndarray, y_host: np.ndarray, sign: float) -> None:
+    """Alternating v-velocity Gaussian blob in the near wake (shedding trigger)."""
+
+    seed_wake_blob(solver, centre=SEED_CENTER, width=SEED_WIDTH, amplitude=SEED_AMPLITUDE, sign=sign)
+
+
+def check_resume_damping(solver: Solver2D, checkpoint_path: Path, flag: int, *, explicit: bool) -> None:
+    """Refuse to continue a checkpoint with the other interior-damping setting.
+
+    ``solver.load_state`` records the setting the checkpoint was written with
+    (``loaded_solid_damping_flag``: the stored key, or inferred from the
+    damping-sink rows of the force history when the key is absent); continuing
+    a damped run undamped (or vice versa) would switch the physics and the
+    cl/cd convention at the resume point. Checkpoints with neither the key nor
+    sink rows (2-row histories) cannot be verified
+    (``loaded_solid_damping_verifiable`` False): they are accepted only when
+    the setting is stated explicitly on the command line (``--damping`` or
+    ``--no-damping``).
+    """
+
+    loaded = getattr(solver, "loaded_solid_damping_flag", None)
+    if loaded is not None and loaded != flag:
+        raise SystemExit(
+            f"{checkpoint_path} was written with solid_damping_flag={loaded} but this run has {flag} "
+            "(default 0; a checkpoint written with the interior damping needs --damping): continuing would "
+            "switch the physics and the cl/cd convention at the resume point")
+    if loaded is None and not getattr(solver, "loaded_solid_damping_verifiable", True) and not explicit:
+        raise SystemExit(
+            f"{checkpoint_path} has no solid_damping_flag key and no sink rows, so its "
+            "interior-damping setting cannot be verified: state it explicitly with --damping or "
+            "--no-damping to resume it")
+
+
+def write_history(output_dir: Path, solver: Solver2D, dt: float) -> None:
+    hist = solver.force_history()
+    n = hist["cl"].size
+    # cl/cd include the interior-damping momentum sink when
+    # config.force_includes_damping (default; zero without damping); keep the
+    # IB-only and sink parts as the Re=1000 script does, so a history whose
+    # convention changes at a resume point can still be disentangled.
+    np.savez(output_dir / "history.npz",
+             t=dt * (1.0 + np.arange(n)), cl=hist["cl"], cd=hist["cd"], dt=dt,
+             cl_ib=hist["cl_ib"], cd_ib=hist["cd_ib"], cl_damp=hist["cl_damp"], cd_damp=hist["cd_damp"],
+             # the numerical switches the run was made with
+             solid_damping_flag=int(solver.config.solid_damping_flag), coupled_flag=int(solver.config.coupled_flag),
+             ib_heat_flag=int(solver.config.ib_heat_flag), viscous_pml_mask=int(bool(solver.config.viscous_pml_mask)),
+             filter_metric_consistent=int(bool(solver.config.filter_metric_consistent)))
+
+
+def write_diagnostics(output_dir: Path, diagnostics: list[dict]) -> None:
+    """Atomic ``diagnostics.npy`` write (object array of per-frame dicts)."""
+
+    path = output_dir / "diagnostics.npy"
+    tmp = path.with_suffix(".tmp.npy")
+    np.save(tmp, np.array(diagnostics, dtype=object))
+    tmp.replace(path)
+
+
+def load_diagnostics(output_dir: Path, iteration: int) -> list[dict]:
+    """Per-frame diagnostics of the earlier launch(es) up to the checkpoint step.
+
+    ``diagnostics.npy`` is rewritten at every checkpoint, so a ``--resume``
+    reloads the records of the earlier segments and the file stays complete
+    across resumes. Records past the checkpoint step belong to the segment
+    that is being re-run and are dropped, so the file stays strictly
+    increasing in ``iteration``.
+    """
+
+    path = output_dir / "diagnostics.npy"
+    if not path.exists():
+        return []
+    records = list(np.load(path, allow_pickle=True))
+    return [r for r in records if int(round(float(r["iteration"]))) <= iteration]
+
+
+def load_frame_times(sidecar_dir: Path, frame_index: int) -> dict[str, list]:
+    """Rows of the ``frame_times.npz`` sidecar for frames below ``frame_index``.
+
+    A frame is captured on ``step % save_every == 0`` OR
+    ``step == total_steps``, so when ``total_steps`` is not a multiple of
+    ``save_every`` the final frame is off the frame grid, and after a
+    ``--resume`` with a larger ``--total-time`` frame ``k`` no longer sits at
+    ``k*save_every*dt``. The sidecar records (frame_index, iteration, time)
+    for every captured frame and is rewritten at every frame save; on resume
+    the rows of frames that will be re-captured (index >= ``frame_index``)
+    are dropped. A run resumed from a launch without a sidecar carries rows
+    from the resume on only. The frame numbering itself is not affected.
+    """
+
+    path = sidecar_dir / "frame_times.npz"
+    rows: dict[str, list] = {"frame_index": [], "iteration": [], "time": []}
+    if path.exists():
+        with np.load(path) as d:
+            keep = d["frame_index"] < frame_index
+            for key in rows:
+                rows[key] = d[key][keep].tolist()
+    return rows
+
+
+def write_frame_times(sidecar_dir: Path, rows: dict[str, list], dt: float) -> None:
+    path = sidecar_dir / "frame_times.npz"
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez(tmp,
+             frame_index=np.asarray(rows["frame_index"], dtype=np.int64),
+             iteration=np.asarray(rows["iteration"], dtype=np.int64),
+             time=np.asarray(rows["time"], dtype=np.float64),
+             dt=dt)
+    tmp.replace(path)
+
+
+def run(args: argparse.Namespace) -> dict:
+    output_dir = Path(args.output)
+    frames_p = output_dir / "pressure_fields"
+    frames_v = output_dir / "velocity_fields"
+    checkpoint_path = output_dir / "checkpoint.npz"
+    resume = args.resume and checkpoint_path.exists()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for d in (frames_p, frames_v):
+        d.mkdir(exist_ok=True)
+        if not resume:
+            for old in d.glob("*.npy"):
+                old.unlink()
+
+    config, mesh, x_host, y_host = build_case(args.backend, args.device, args.total_time)
+    solver = Solver2D.initialize(config, mesh=mesh)
+    py, px = config.physical_slice
+    np.savez(output_dir / "mesh_axes.npz", x=x_host[px], y=y_host[py])
+
+    dt = config.dt
+    total_steps = config.total_steps if args.steps is None else args.steps
+    save_every = config.save_every
+    seed_steps = (
+        {int(round(t / dt)): sign for t, sign in SEED_TIMES_SIGNS} if args.seed else {}
+    )
+
+    diagnostics: list[dict] = []
+    frame_index = 0
+    # one sidecar at the run root (two frame directories share the index)
+    frame_times: dict[str, list] = {"frame_index": [], "iteration": [], "time": []}
+
+    if resume:
+        extras = solver.load_state(checkpoint_path)
+        # never continue a checkpoint with the other interior-damping setting
+        check_resume_damping(solver, checkpoint_path, SOLID_DAMPING_FLAG,
+                             explicit=bool(getattr(args, "damping", False) or getattr(args, "no_damping", False)))
+        frame_index = int(extras["frame_index"])
+        diagnostics = load_diagnostics(output_dir, solver.iteration)
+        frame_times = load_frame_times(output_dir, frame_index)
+        print(f"Resumed from checkpoint: step {solver.iteration}, t={solver.time:.3f}", flush=True)
+        print(f"  reloaded {len(diagnostics)} diagnostics records (iteration <= {solver.iteration}) "
+              f"and {len(frame_times['frame_index'])} frame_times rows (frame_index < {frame_index})",
+              flush=True)
+    else:
+        initialize_potential_flow(solver, x_host, y_host)
+
+    b = solver.state.backend
+
+    def capture() -> None:
+        nonlocal frame_index
+        s = solver.state
+        p = b.to_numpy(s.p)[py, px].astype(np.float32)
+        vmag = np.sqrt(b.to_numpy(s.u) ** 2 + b.to_numpy(s.v) ** 2)[py, px].astype(np.float32)
+        np.save(frames_p / f"pressure_step_{frame_index:05d}.npy", p)
+        np.save(frames_v / f"vmag_step_{frame_index:05d}.npy", vmag)
+        frame_times["frame_index"].append(frame_index)
+        frame_times["iteration"].append(int(solver.iteration))
+        frame_times["time"].append(float(solver.time))
+        write_frame_times(output_dir, frame_times, dt)
+        frame_index += 1
+
+    if not resume:
+        capture()
+
+    print(
+        f"N-S cylinder Re={config.reynolds:g} Ma={config.mach}: grid {config.nx}x{config.ny} "
+        f"(physical {config.nx - 2 * NPML}x{config.ny - 2 * NPML}), dx_min={DX}, "
+        f"dt={dt:.6f}, steps={total_steps}, save_every={save_every}, "
+        f"backend={config.backend}/{config.device}, IB points={config.cylinder_points}, "
+        f"coupled={config.coupled_flag}, damping={config.solid_damping_flag}, heat={config.ib_heat_flag}, "
+        f"metric_filter={config.filter_metric_consistent}",
+        flush=True,
+    )
+
+    interval_t0 = walltime.time()
+    start_step = solver.iteration
+    for step in range(start_step + 1, total_steps + 1):
+        if step in seed_steps:
+            seed_wake(solver, x_host, y_host, seed_steps[step])
+            print(f"  seeded wake (sign {seed_steps[step]:+.0f}) at step {step}, t={solver.time:.3f}", flush=True)
+        solver.step()
+        if step % save_every == 0 or step == total_steps:
+            capture()
+            diag = solver.diagnostics()
+            diagnostics.append(diag)
+            elapsed = walltime.time() - interval_t0
+            interval_t0 = walltime.time()
+            print(
+                f"  step {step:6d}/{total_steps}  t={solver.time:8.3f}  "
+                f"p=[{diag['p_min']:.4f},{diag['p_max']:.4f}]  cd={diag['cd']:+.4f}  "
+                f"cl={diag['cl']:+.5f}  nan={int(diag['has_nan'])}  "
+                f"({elapsed / save_every * 1000.0:.0f} ms/step)",
+                flush=True,
+            )
+            if diag["has_nan"]:
+                print("  !! NaN detected, stopping early", flush=True)
+                break
+        if step % args.checkpoint_every == 0 or step == total_steps:
+            solver.save_state(checkpoint_path, extra={"frame_index": frame_index})
+            write_history(output_dir, solver, dt)
+            # same cadence as the checkpoint, so a kill loses at
+            # most one checkpoint interval of per-frame diagnostics.
+            write_diagnostics(output_dir, diagnostics)
+
+    write_history(output_dir, solver, dt)
+    write_diagnostics(output_dir, diagnostics)
+    print(f"Done: {frame_index} frames, final t={solver.time:.3f} -> {output_dir}", flush=True)
+    return {"frames": frame_index, "final_time": solver.time, "output_dir": str(output_dir)}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", default="torch", choices=["numpy", "torch"])
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--steps", type=int, default=None, help="override total steps (smoke tests)")
+    parser.add_argument("--total-time", type=float, default=TOTAL_TIME)
+    parser.add_argument("--output", default=str(OUTPUT_DIR))
+    parser.add_argument("--resume", action="store_true", help="resume from checkpoint.npz if present")
+    parser.add_argument("--checkpoint-every", type=int, default=10000)
+    parser.add_argument("--seed", action="store_true",
+                        help="apply the three alternating near-wake v-blob seeds (off by default)")
+    parser.add_argument("--heated-wall", action="store_true",
+                        help="IB Dirichlet wall temperature T_w = 1.1 T_inf (ib_heat_flag=1)")
+    parser.add_argument("--no-coupled", action="store_true", help="once-per-step IB forcing (coupled_flag=0)")
+    parser.add_argument("--damping", action="store_true",
+                        help="interior solid damping (sigma 20, ramp from 3 cells inside the surface; off by default, "
+                             "as in the thesis)")
+    parser.add_argument("--no-damping", action="store_true",
+                        help="keep the default explicitly: no interior damping")
+    parser.add_argument("--no-visc-pml-mask", action="store_true", help="viscous fluxes also inside the PML")
+    parser.add_argument("--jq-filter", action="store_true", help="filter J*Q instead of Q/J (filter_metric_consistent=False)")
+    parser.add_argument("--stage-kernel", default="auto", choices=["auto", "reference", "triton", "cute_dsl"])
+    args = parser.parse_args()
+    global COUPLED_FLAG, SOLID_DAMPING_FLAG, IB_HEAT_FLAG, VISCOUS_PML_MASK, FILTER_METRIC_CONSISTENT, STAGE_KERNEL
+    STAGE_KERNEL = args.stage_kernel
+    COUPLED_FLAG = 0 if args.no_coupled else 1
+    if args.damping and args.no_damping:
+        raise SystemExit("--damping and --no-damping are mutually exclusive")
+    SOLID_DAMPING_FLAG = 1 if args.damping else 0
+    IB_HEAT_FLAG = 1 if args.heated_wall else 0
+    VISCOUS_PML_MASK = not args.no_visc_pml_mask
+    FILTER_METRIC_CONSISTENT = not args.jq_filter
+    print(run(args), flush=True)
+
+
+if __name__ == "__main__":
+    main()

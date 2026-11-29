@@ -1,0 +1,131 @@
+{
+  "schema": "pycartcaas.core3d.case.v1",
+  "case": "sphere_ns",
+  "preset": "multigpu_validation_2x",
+  "config": {
+    "nx": 400,
+    "ny": 240,
+    "nz": 240,
+    "length_x": 10.0,
+    "length_y": 6.0,
+    "length_z": 6.0,
+    "origin": [
+      -3.0,
+      -3.0,
+      -3.0
+    ],
+    "gamma": 1.4,
+    "mach": 0.3,
+    "freestream_velocity": [
+      0.3,
+      0.0,
+      0.0
+    ],
+    "ns_flag": 1,
+    "reynolds": 800.0,
+    "reference_velocity": 0.3,
+    "reference_length": 1.0,
+    "prandtl": 0.7,
+    "viscosity_law": "sutherland",
+    "temperature_ref": 288.0,
+    "sutherland_temperature": 124.0,
+    "cfl": 0.6,
+    "dt_max": null,
+    "periodic_axes": [],
+    "sponge_cells": 36,
+    "sponge_strength": 20.0,
+    "filter_sigma": 0.003,
+    "backend": "torch",
+    "device": "cuda:0",
+    "compile_rhs": false,
+    "total_steps": 100,
+    "viscous_scheme": "direct_laplacian",
+    "dc_filter_enabled": true,
+    "dc_filter_threshold": 1e-05,
+    "dc_filter_scale": 1.0
+  },
+  "geometry": {
+    "type": "sphere",
+    "radius": 0.5,
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "mesher": "fibonacci"
+  },
+  "surface_edge": 0.028749999999999998,
+  "omega": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "end_time": 5.0,
+  "sample_every": 10,
+  "probe_points": [
+    [
+      -1.6,
+      0.0,
+      0.2
+    ],
+    [
+      2.5,
+      0.0,
+      0.2
+    ],
+    [
+      0.0,
+      1.8,
+      0.2
+    ],
+    [
+      0.0,
+      0.0,
+      1.8
+    ],
+    [
+      0.0,
+      0.0,
+      -1.8
+    ]
+  ],
+  "seed_wake": true,
+  "purpose": "Short refined-grid distributed workflow/animation verification; no statistical or acoustic-convergence claim.",
+  "initial_condition": "stokes_sphere",
+  "seed_relative_amplitude": 0.01,
+  "checkpoint_every": 1000,
+  "ib_linear_solver": "direct",
+  "ib_distribution_flag": 3,
+  "ib_density_mode": "exact",
+  "filter_reference_dt": 0.005,
+  "initialization_notice": "Fresh initial condition at t=0 on this refined grid. No coarse checkpoint is silently interpolated. Reproducing a mature branch requires an explicit verified regridding workflow.",
+  "distributed": {
+    "world_size": 8,
+    "axis": "z",
+    "halo_width": 6,
+    "surface_strategy": "root_sparse_exact",
+    "checkpoint_layout": "rank_sharded",
+    "device_mapping": "Runner replaces config.device from LOCAL_RANK; do not place every rank on cuda:0."
+  },
+  "resource_planning": {
+    "baseline_spacing_xyz": [
+      0.05,
+      0.05,
+      0.05
+    ],
+    "refinement": {
+      "spacing_refinement": 2,
+      "volume_cells_ratio": 8,
+      "surface_markers_asymptotic_ratio": 4,
+      "steps_same_time_acoustic_ratio": 2,
+      "steps_same_time_viscous_ratio": 4,
+      "fluid_cell_updates_same_time_acoustic_ratio": 16,
+      "fluid_cell_updates_same_time_viscous_ratio": 32,
+      "interpretation": "Same physical duration; acoustic dt scales as h, viscous dt as h^2. Not a measured wall-time/speedup estimate. Root sparse factorization and communication add costs."
+    },
+    "profile": "validation",
+    "duration_is_acceptance_evidence": false,
+    "background_filter_reference_dt_preserved": 0.005,
+    "adcf_note": "ADCF remains configured per RK projection; background filter time scaling does not rescale ADCF. Refined dt changes its application cadence."
+  }
+}

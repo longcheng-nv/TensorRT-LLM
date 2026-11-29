@@ -1,0 +1,86 @@
+{
+  "schema": "pycartcaas.core3d.case.v1",
+  "case": "sphere_ns",
+  "preset": "smoke",
+  "config": {
+    "nx": 24,
+    "ny": 24,
+    "nz": 24,
+    "length_x": 6.0,
+    "length_y": 6.0,
+    "length_z": 6.0,
+    "origin": null,
+    "gamma": 1.4,
+    "mach": 0.2,
+    "freestream_velocity": [
+      0.2,
+      0.0,
+      0.0
+    ],
+    "ns_flag": 1,
+    "reynolds": 300.0,
+    "reference_velocity": 0.2,
+    "reference_length": 1.0,
+    "prandtl": 0.7,
+    "viscosity_law": "sutherland",
+    "temperature_ref": 288.0,
+    "sutherland_temperature": 124.0,
+    "cfl": 0.4,
+    "dt_max": null,
+    "periodic_axes": [],
+    "sponge_cells": 4,
+    "sponge_strength": 20.0,
+    "filter_sigma": 0.01,
+    "backend": "numpy",
+    "device": "cpu",
+    "compile_rhs": false,
+    "total_steps": 100
+  },
+  "geometry": {
+    "type": "sphere",
+    "radius": 0.5,
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "surface_edge": 0.2875,
+  "omega": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "end_time": 2.5,
+  "filter_reference_dt": 0.018241517694272163,
+  "sample_every": 2,
+  "probe_points": [
+    [
+      -1.6,
+      0.0,
+      0.2
+    ],
+    [
+      1.6,
+      0.0,
+      0.2
+    ],
+    [
+      0.0,
+      1.6,
+      0.2
+    ],
+    [
+      0.0,
+      0.0,
+      1.6
+    ],
+    [
+      0.0,
+      0.0,
+      -1.6
+    ]
+  ],
+  "seed_wake": true,
+  "purpose": "workflow verification"
+}

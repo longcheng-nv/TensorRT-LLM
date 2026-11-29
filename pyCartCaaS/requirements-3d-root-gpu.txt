@@ -1,0 +1,6 @@
+# Optional exact-density root_gpu execution in an existing CUDA13 environment.
+# CPU/default direct execution does not need these GPU packages.
+-r requirements-3d.txt
+torch>=2.7
+# Large surfaces use sparse matrix-free PCG; small root-only Cholesky uses Torch.
+cupy-cuda13x>=14.2,<15

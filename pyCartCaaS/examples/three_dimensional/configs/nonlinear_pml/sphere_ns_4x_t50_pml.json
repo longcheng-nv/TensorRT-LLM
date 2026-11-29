@@ -1,0 +1,214 @@
+{
+  "schema": "pycartcaas.core3d.case.v1",
+  "case": "sphere_ns",
+  "preset": "multigpu_4x_t50_explicit_stabilized_explicit_graph_fp64",
+  "config": {
+    "nx": 800,
+    "ny": 480,
+    "nz": 480,
+    "length_x": 10.0,
+    "length_y": 6.0,
+    "length_z": 6.0,
+    "origin": [
+      -3.0,
+      -3.0,
+      -3.0
+    ],
+    "gamma": 1.4,
+    "mach": 0.3,
+    "freestream_velocity": [
+      0.3,
+      0.0,
+      0.0
+    ],
+    "ns_flag": 1,
+    "reynolds": 800.0,
+    "reference_velocity": 0.3,
+    "reference_length": 1.0,
+    "prandtl": 0.7,
+    "viscosity_law": "sutherland",
+    "temperature_ref": 288.0,
+    "sutherland_temperature": 124.0,
+    "cfl": 0.6,
+    "dt_max": null,
+    "periodic_axes": [],
+    "sponge_cells": 72,
+    "sponge_strength": 20.0,
+    "filter_sigma": 0.03,
+    "backend": "torch",
+    "device": "cuda:0",
+    "compile_rhs": true,
+    "total_steps": 100,
+    "viscous_scheme": "energy_stable",
+    "dc_filter_enabled": true,
+    "dc_filter_threshold": 1e-05,
+    "dc_filter_scale": 1.0,
+    "boundary_condition": "nonlinear_pml",
+    "pml_cells": 72,
+    "pml_sigma_max": 20.0,
+    "pml_exponent": 4.0,
+    "pml_formulation": "euler"
+  },
+  "geometry": {
+    "type": "sphere",
+    "radius": 0.5,
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "mesher": "fibonacci"
+  },
+  "surface_edge": 0.014374999999999999,
+  "omega": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "end_time": 50.0,
+  "sample_every": 20,
+  "probe_points": [
+    [
+      -1.6,
+      0.0,
+      0.2
+    ],
+    [
+      2.5,
+      0.0,
+      0.2
+    ],
+    [
+      0.0,
+      1.8,
+      0.2
+    ],
+    [
+      0.0,
+      0.0,
+      1.8
+    ],
+    [
+      0.0,
+      0.0,
+      -1.8
+    ]
+  ],
+  "seed_wake": true,
+  "purpose": "Independent nonlinear-PML t=0 to t=50 branch on the completed historical fourfold-refined grid. Three orthogonal static-pressure/velocity planes and true three-dimensional vortex movies are required. PML and, for N-S, energy_stable viscosity are explicit numerical changes; this is not a grid-only comparison.",
+  "initial_condition": "compact_stokes_sphere",
+  "seed_relative_amplitude": 0.01,
+  "checkpoint_every": 1000,
+  "ib_linear_solver": "root_gpu",
+  "ib_distribution_flag": 3,
+  "ib_density_mode": "exact",
+  "filter_reference_dt": 0.005,
+  "initialization_notice": "Fresh compact divergence-free base with R0=.75/R1=1.8, plus one compact solenoidal 1% wake seed. Initial boundary mismatch removed. Finite-Re near-body/transition startup remains. An explicitly stronger sixth-order numerical filter is selected after controlled t3 single/two-GPU comparison; no long-time stability or grid-convergence claim follows from that short control. Explicit graph execution starts fresh at t=0, preserves FP64/operator/tolerances and does not reuse a prior startup field. New independent nonlinear-PML branch; preserve physical grid, end time, initial field and filters. Layer uses thesis Euler formulation, not full viscous-gradient-memory PML. Start fresh with zero PML memory; do not reinterpret a historical sponge checkpoint or overwrite old results.",
+  "distributed": {
+    "world_size": 5,
+    "axis": "z",
+    "halo_width": 6,
+    "surface_strategy": "root_gpu_exact_sparse_block_pcg",
+    "checkpoint_layout": "rank_sharded",
+    "device_mapping": "Runner replaces config.device from LOCAL_RANK; do not place every rank on cuda:0."
+  },
+  "resource_planning": {
+    "baseline_spacing_xyz": [
+      0.05,
+      0.05,
+      0.05
+    ],
+    "refinement": {
+      "spacing_refinement": 4,
+      "volume_cells_ratio": 64,
+      "surface_markers_asymptotic_ratio": 16,
+      "steps_same_time_acoustic_ratio": 4,
+      "steps_same_time_viscous_ratio": 16,
+      "fluid_cell_updates_same_time_acoustic_ratio": 256,
+      "fluid_cell_updates_same_time_viscous_ratio": 1024,
+      "interpretation": "Same physical duration; acoustic dt scales as h, viscous dt as h^2. Not a measured wall-time/speedup estimate. Root sparse factorization and communication add costs."
+    },
+    "profile": "t50_long",
+    "duration_is_acceptance_evidence": false,
+    "background_filter_reference_dt_preserved": 0.005,
+    "adcf_note": "ADCF remains configured per RK projection; background filter time scaling does not rescale ADCF. Refined dt changes its application cadence."
+  },
+  "source_baseline": {
+    "path": "examples/three_dimensional/configs/sphere_re800_production.json",
+    "sha256": "02ef743b5e799fbba6595b60e156ec9247e79ed8c040abb2f570499c30637e27",
+    "refinement_each_axis": 4,
+    "parameter_changes": {
+      "nx_ny_nz": "each multiplied by 4",
+      "sponge_cells": "Historical refinement multiplied the sponge width by four. New PML uses explicit config.pml_cells; this inactive sponge compatibility field does not select the new boundary.",
+      "surface_edge": "divided by 4 to preserve surface/fluid spacing ratio",
+      "end_time": 50.0,
+      "compile_rhs": true,
+      "initial_condition": "Global Stokes replaced explicitly by compact divergence-free streamfunction IC, R0=.75/R1=1.8; fixes demonstrated incoming boundary startup pulse.",
+      "seed_type": "One compact solenoidal wake perturbation, globally normalized to max speed .01*Uref, preserving pressure.",
+      "filter_sigma": {
+        "baseline": 0.003,
+        "candidate": 0.03,
+        "reason": "Historical refined near-wall high-frequency control retained in this new branch. New PML boundary and energy_stable viscosity are additional explicit changes. The original .003 control remains archived."
+      }
+    },
+    "preserved": [
+      "domain",
+      "origin",
+      "gamma",
+      "reynolds",
+      "mach",
+      "freestream_velocity",
+      "reference_length",
+      "reference_velocity",
+      "viscosity_law",
+      "prandtl",
+      "dc_filter_threshold",
+      "dc_filter_scale",
+      "filter_reference_dt",
+      "ib_distribution_flag",
+      "ib_density_mode"
+    ],
+    "scope": "Historical original-grid provenance. Its retained fields and changes describe the historical refinement path, not a claim that this new PML branch preserves the historical boundary or viscous discretization."
+  },
+  "output_requirements": {
+    "pressure_xyz_planes": true,
+    "velocity_xyz_planes": true,
+    "vortex_isosurface_from_true_3d_volume": true,
+    "physical_frame_interval": 0.5,
+    "physical_end_time": 50.0,
+    "checkpoint_physical_interval": 5.0,
+    "checkpoint_layout": "rank_owned_chunks",
+    "initialization": "fresh baseline analytic state, no interpolation from an old mesh",
+    "checkpoint_retention": "All scheduled 5-unit checkpoints at t5,10,...,50 are retained. No rolling deletion or milestone-only retention is implemented."
+  },
+  "capture_mode": "long3d",
+  "animation_interval": 0.5,
+  "visualization_max_axis": 320,
+  "vortex_max_axis": 128,
+  "vortex_bounds": [
+    [
+      -0.75,
+      5.5
+    ],
+    [
+      -1.8,
+      1.8
+    ],
+    [
+      -1.8,
+      1.8
+    ]
+  ],
+  "vortex_isovalue": 0.009,
+  "checkpoint_interval": 5.0,
+  "initial_transition_inner": 0.75,
+  "initial_transition_outer": 1.8,
+  "seed_type": "compact_solenoidal",
+  "baseline_h4_nxyz": [
+    800,
+    480,
+    480
+  ],
+  "numerical_control_notice": "Same physical interior grid, end time, Reynolds number, freestream, initialization, numerical filters and immersed operator as the completed historical sponge case. The outer boundary is deliberately changed from sponge to thesis A20 nonlinear Euler-form PML; N-S viscosity/heat conduction vanish in that layer. This is a boundary-method study, not a grid-only or execution-only comparison. The explicitly selected background sigma .03 / reference dt .005 is retained; comparison with the older sigma .003 branch remains a separate multi-factor study. Execution decomposition hint is 5 ranks; actual gate UUIDs and report determine execution. This partition choice does not change the physical interior PDE. The new PML N-S branch also explicitly replaces historical direct_laplacian with energy_stable viscous discretization; physical viscosity/Re and inviscid DRP coefficients remain fixed. Historical direct-interface controls are retained separately and are not final N-S stability evidence.",
+  "ib_root_gpu_graph_batch_size": 8
+}

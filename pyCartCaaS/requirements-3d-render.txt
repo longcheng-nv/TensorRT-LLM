@@ -1,0 +1,6 @@
+# Optional movie export; the renderer also accepts a system ffmpeg executable.
+-r requirements-3d.txt
+Pillow>=9
+imageio-ffmpeg>=0.5
+# Q-criterion isosurfaces (marching cubes) of the vortex renderers and the rotor12 report.
+scikit-image>=0.22
