@@ -40,6 +40,22 @@ PATCH = HERE / "patches" / "sdk-minimal.local.yml"
 DEFAULT_HOME = HERE.parent.parent / "dsh" / "home"  # /Users/<you>/Models/dsh/home
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 EFFORTS = ("off", "low", "high", "max")
+# Appended to the next prompt after a step stopped at the output cap: the harness drops the cut tool
+# call, so without this the model cannot tell that its last action never ran.
+CUT_OFF_NOTE = (
+    "<system-reminder>\nYour previous response reached the {n}-token output limit and was cut off there. "
+    "Everything after the cut was lost: if it was a tool call (for example one writing a file), that call was "
+    "discarded and did not run. Do not retry it in one piece: write long content in parts of at most about 300 "
+    "lines (create the file with the first part, then append each further part with cat >> file <<'EOF').\n"
+    "</system-reminder>"
+)
+
+
+def compact_threshold(context: int, max_tokens: int, headroom: int | None = None) -> int:
+    """Where dsh's compaction-basic summarizes (its resolveCompactSpec): min(0.8 x window, window -
+    output cap - headroom); headroom as the overlays set it (DSV41_COMPACT_HEADROOM or window / 8)."""
+    headroom = context // 8 if headroom is None else headroom
+    return min(int(context * 0.8), context - max_tokens - headroom)
 
 # ------------------------------------------------------------------------------ terminal output
 
@@ -551,6 +567,7 @@ class Term:
         self.session = None
         self.live = Live(self.base, thinking=self.effort != "off", enabled=TTY)
         self.approver: threading.Thread | None = None
+        self.cut_off = False  # the last step stopped at the output cap: tell the model with the next prompt
 
     # -- harness lifecycle
     def _config(self):
@@ -561,6 +578,9 @@ class Term:
             "DSH_TELEMETRY_MODE": "DISABLED",
             "DSV41_CONTEXT": str(self.a.context),
             "DSV41_MAX_TOKENS": str(self.a.max_tokens),
+            # the adapter's default effort: requests that name none (context compaction) use the
+            # session's effort, so they render the same system prompt and reuse the server's cache
+            "DSV41_EFFORT": self.effort,
             "DSH_PERMISSION_MODE": self.a.permission,
             # web search + login-capable browser (MCP servers in harness/dsv41_tools.py)
             "DSV41_TOOLS_PYTHON": os.environ.get("DSV41_TOOLS_PYTHON") or str(dsh_root / "tools-venv" / "bin" / "python"),
@@ -656,6 +676,9 @@ class Term:
         t0 = time.time()
         steps = {"n": 0}
         final = {"reason": None}
+        if self.cut_off:  # the model cannot see that its last step was cut: say so once
+            blocks = [*blocks, {"type": "text", "text": CUT_OFF_NOTE.format(n=self.a.max_tokens)}]
+            self.cut_off = False
 
         def on(n):
             ev = n.payload.get("event") if isinstance(n.payload, dict) else None
@@ -670,9 +693,16 @@ class Term:
                 self._show_result(data.get("message") or {})
             elif kind == "llm/retry":
                 out(c(YELLOW, f"↻ 模型请求重试：{json.dumps(data, ensure_ascii=False)[:200]}"))
+            elif kind in ("compaction/start", "compaction/summary", "compaction/end", "compaction/prune"):
+                self._show_compaction(kind, data)
             elif kind == "turn/end":
                 final["reason"] = (data.get("reason") or {}).get("kind")
-                if final["reason"] not in ("completed", None):
+                if final["reason"] == "max-tokens":
+                    self.cut_off = True
+                    out(c(YELLOW, f"■ 这一步的输出写到单步上限 {self.a.max_tokens:,} token 被截断：截断处之后的内容丢了；"
+                                  "如果正在调用工具（比如一次写入一个大文件），这次调用没有执行。"))
+                    out(c(YELLOW, "  你的下一条消息会自动附上这个说明，模型会改成分段写。也可以用 --max-tokens 调高上限。"))
+                elif final["reason"] not in ("completed", None):
                     out(c(RED, f"■ 本轮结束：{json.dumps(data.get('reason'), ensure_ascii=False)[:400]}"))
 
         self.live.start()
@@ -683,6 +713,21 @@ class Term:
         took = time.time() - t0
         out(c(GRAY, f"── {steps['n']} 步 · {took:.0f}s · {r.finish_reason}"))
         return r.final_response
+
+    def _show_compaction(self, kind: str, data: dict) -> None:
+        """dsh's automatic context compaction (compaction-basic): old tool outputs cut first, then the
+        older history summarized by the model itself -- a pause of minutes worth naming."""
+        with io_lock:
+            clear_status()
+            if kind == "compaction/prune":
+                out(c(GRAY, f"⟲ 上下文接近上限：裁剪了一个旧的工具输出（约 {data.get('shadowedTokenCount', 0):,} token，保留开头和结尾）"))
+            elif kind == "compaction/start":
+                out(c(GRAY, "⟲ 上下文接近上限：模型正在把较早的对话写成摘要，接着继续当前任务（需要几分钟）…"))
+            elif kind == "compaction/summary":
+                n_out = (data.get("usage") or {}).get("outputTokens")
+                out(c(GRAY, f"⟲ 已把约 {data.get('shadowedTokenCount', 0):,} token 的较早对话压缩成摘要" + (f"（摘要 {n_out:,} token）" if n_out else "")))
+            elif data.get("error"):
+                out(c(YELLOW, f"⟲ 压缩没有成功，继续当前任务：{json.dumps(data.get('error'), ensure_ascii=False)[:300]}"))
 
     def _show_message(self, msg: dict, shown_live: bool) -> None:
         with io_lock:
@@ -746,7 +791,9 @@ class Term:
         mode = os.environ.get("DSV41_SERVER_MODE", "?")
         perm = {"workspace-write": "只能写当前目录和 /tmp", "read-only": "只读", "danger-full-access": "完全访问（不受沙箱限制）"}
         out(c(BOLD, "DeepSeek-V4.1-Flash · DeepSeek Harness（minimal）· 本地 DeepInfer-Mac"))
-        out(c(GRAY, f"  服务 {self.base}（{mode}）· 推理强度 {self.effort} · 上下文 {self.a.context:,} · 单步输出上限 {self.a.max_tokens:,}"))
+        th = compact_threshold(self.a.context, self.a.max_tokens, int(os.environ["DSV41_COMPACT_HEADROOM"]) if os.environ.get("DSV41_COMPACT_HEADROOM") else None)
+        auto = f"约 {th:,} 时自动压缩" if th > 0 else "窗口太小，不会自动压缩"
+        out(c(GRAY, f"  服务 {self.base}（{mode}）· 推理强度 {self.effort} · 上下文 {self.a.context:,}（{auto}）· 单步输出上限 {self.a.max_tokens:,}"))
         out(c(GRAY, f"  工作目录 {self.cwd} · 权限：{perm.get(self.a.permission, self.a.permission)}"))
         web = "web_fetch + 搜索" + (" + 浏览器（可登录，/browser off 关闭）" if self.browser else "（浏览器已关，/browser on 打开）")
         out(c(GRAY, f"  会话 {self.session.id} · 联网：{web}"))
@@ -918,7 +965,7 @@ def main(argv=None) -> int:
     ap.add_argument("--image", action="append", default=[], help="attach an image to the first --prompt")
     ap.add_argument("--resume", nargs="?", const="last", help="resume a session of this directory (id, or the last one)")
     ap.add_argument("--effort", choices=EFFORTS, default=os.environ.get("DSV41_EFFORT", "low"))
-    ap.add_argument("--context", type=int, default=int(os.environ.get("DSV41_CONTEXT", 65536)))
+    ap.add_argument("--context", type=int, default=int(os.environ.get("DSV41_CONTEXT", 131072)))
     ap.add_argument("--max-tokens", type=int, default=int(os.environ.get("DSV41_MAX_TOKENS", 16384)))
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--full-access", dest="permission", action="store_const", const="danger-full-access")

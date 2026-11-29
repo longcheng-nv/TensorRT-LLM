@@ -5,15 +5,17 @@
 一条命令：`dsv41`。它会先确认本地模型服务在跑（没跑就在后台启动），然后在**当前目录**打开一个终端 agent。这个 agent 是 DeepSeek 官方的 DeepSeek Harness（`dsh`），用的是 `sdk-minimal` 配置，也就是模型卡里 "DSH Minimal" 那套脚手架：一句话人设，加持久 bash、`read_image`、`working_directory` 三个工具。
 
 ```
-dsv41                     终端 agent（当前目录）；需要时自动启动模型服务
+dsv41 [--effort E]        终端 agent（当前目录）；需要时自动启动模型服务
 dsv41 -p "问题"            只问一句就退出（可重复 -p；--image 图片 附图）
 dsv41 --resume            继续本目录最近一次会话
-dsv41 web                 浏览器界面（默认 Minimal agent，可拖图片）；会自动打开浏览器，
+dsv41 web [--effort E]    浏览器界面（默认 Minimal agent，可拖图片）；会自动打开浏览器，
                           地址是终端里打印的 http://127.0.0.1:3080/?token=…（需要带 token 访问）
-dsv41 serve [--lossless] [--cache-gb N]   只启动模型服务（后台）
-dsv41 stop | restart | status | log
-dsv41 test [--quick]      整套验收测试（15 项，含搜索、web_fetch、登录流程、截图），结果写到 ~/Models/logs/dsh/
+dsv41 serve [--lossless] [--cache-gb N] [--effort E]   只启动模型服务（后台）
+dsv41 stop | restart [同 serve 的参数] | status | log
+dsv41 test [--quick]      整套验收测试（16 项，含搜索、web_fetch、登录流程、截图、上下文压缩），结果写到 ~/Models/logs/dsh/
 ```
+
+`--effort` 是推理强度：`off | low | high | max`，默认 `low`，详见下面“推理强度”一节。
 
 ## 一键部署（新 Mac）
 
@@ -74,6 +76,27 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 | `low`（默认） | 简短思考，交互使用合适 |
 | `high` / `max` | 思考更充分，适合复杂任务。但在约 10 tok/s 下，几百到上千 token 的思考就是一两分钟 |
 
+在哪里设：
+- **终端 agent：** 启动时 `dsv41 --effort high`（或环境变量 `DSV41_EFFORT=high`），会话里随时 `/effort max`。上下文压缩时写摘要的请求也用这个强度：强度写在系统提示的第一行（`Reasoning Effort: 50`），用同一个强度才能复用服务端已经算好的整段对话。
+- **浏览器界面：** `dsv41 web --effort high` 设界面的默认强度，界面里仍然可以改。
+- **API（`dsv41 serve`）：** 请求自己指定强度：Chat Completions 用 `reasoning_effort`，Messages 用 `output_config.effort`，Responses 用 `reasoning.effort`（`none` 表示不思考）。请求没指定时 API 默认是 `high`；`dsv41 serve --effort low` 把这个默认值改成 `low`（`off` = 默认不思考）。明确写了强度、或者明确开关思考的请求不受影响。服务已在运行时用 `dsv41 restart --effort low`，`dsv41 status` 会显示当前的默认值。
+
+### 长任务：上下文窗口和自动压缩
+
+- **窗口。** agent 按 128K token 规划上下文（`DSV41_CONTEXT`，默认 131072）。服务端最多接受 256K，模型本身用 YaRN 支持到 1M。本机检查（`mac-deploy-tests/long_context_check.py`，2026-11-29，fast 模式）：约 107K token 的提示（本仓库的源码）里插了 5 条事实，其中两条在 64K 之后（73K、85K），模型全部按顺序找回；反向查找和关于末尾源码的提问也都答对。冷读入 107K 用了 804 秒（133 tok/s），接着同一会话的下一轮复用了全部前缀，12 秒就开始回答；这么长的上下文里生成约 8–9 tok/s。
+- **自动压缩。** 每次调用模型之前，harness 用服务端报告的 token 数估算当前上下文，超过阈值时压缩。阈值是 min(窗口 × 0.8, 窗口 − 单步输出上限 − 摘要预算)，默认约 98K。压缩分两步：
+  1. 先裁剪旧的工具输出：超过 8,192 字符的只留开头 4,096 和结尾 1,024 字符。
+  2. 还不够，就让模型把较早的对话写成一份结构化摘要（要求、文件、错误、正在做的事……），最近约 18K token 原样保留，然后接着做当前任务。
+  终端会用 ⟲ 提示。代价不小：
+  - **重读被压缩的部分：** 写摘要的请求要把这段对话重新读一遍。服务端的前缀缓存只能从上一个请求的末尾或共享的 system 前缀接着算，退不回对话中间。128K 窗口下约 8 万 token，要十分钟左右。
+  - **生成摘要：** 几分钟。
+  - **之后的一步：** 重新读入摘要和保留的原文，2–3 分钟。
+
+  一次压缩合计约 15 分钟，好在要累积到约 98K 才发生一次。`dsv41 test` 的 16K 小窗口检查实测：压缩 3.2K token 用了 147 秒，摘要 725 token，之后的回答仍然答出了被压缩部分里的暗号。
+- **单步输出上限。** 每一步的思考、回答和工具调用合计最多 16,384 token（`DSV41_MAX_TOKENS`）。写到上限时，截断处之后的内容会丢掉；如果当时正在写工具调用（比如用一条命令写一个大文件），这次调用不会执行。系统提示要求模型把超过约 300 行的文件分几次写；万一还是被截断，终端会说明，并在你的下一条消息里告诉模型。
+- **调整。** `DSV41_CONTEXT` 改窗口，`DSV41_MAX_TOKENS` 改单步上限，`DSV41_COMPACT_HEADROOM` 改摘要预算（默认是窗口的 1/8，也是摘要的长度上限）。终端启动时会显示当前窗口和压缩阈值。
+- **2026-11-29 之前的版本没有压缩。** dsh 压缩插件的摘要预算默认是 65,536 token（按云端 1M 窗口设的），放在 64K 的本地窗口里算出来的阈值是负数，插件只记一条警告就不再压缩，会话会一直长过窗口。
+
 ## 速度预期（M4 Pro 48 GB，默认 `--fast` 模式，专家缓存 8 GB）
 
 | 场景 | 实测（`dsv41 test`，2026-11-24；新会话与带图为 2026-11-27） |
@@ -101,8 +124,10 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 | `~/.local/bin/dsv41` | 指向本目录 `dsv41` 的软链接 |
 
 `patches/sdk-minimal.local.yml` 在官方 `sdk-minimal` 之上改了这些：
-- **本地端点。** 上下文窗口按 64K 规划，`DSV41_CONTEXT` 可改；超过就自动压缩。服务端上限是 256K，但冷 prefill 只有约 140 tok/s，64K 就要约 8 分钟。
-- **输出上限。** 每步 16K token。
+- **本地端点。** 上下文窗口按 128K 规划（`DSV41_CONTEXT`）；服务端上限是 256K。冷 prefill 只有约 140 tok/s，读满 128K 要十几分钟，但同一会话里每一步只读新增的部分。
+- **默认推理强度。** 适配器的 `reasoningEffort` 跟随会话的强度（`DSV41_EFFORT`），没写强度的请求（上下文压缩）也用它。
+- **上下文压缩。** 给 `compaction-basic` 配上适合本地窗口的摘要预算（窗口的 1/8），加上旧工具输出的裁剪（`tool-result-pruner`），见上面“长任务”一节。
+- **输出上限。** 每步 16K token；人设后面加了一条规则：大文件分几次写，因为被上限截断的工具调用不会执行。
 - **不断流。** 不设 5 分钟空闲超时，长时间 prefill 期间服务端没有输出，不应被当成断流。
 - **关掉上传扩展。** 官方默认每个请求都附带整段会话日志（最多 8 MiB）和插件清单，本地服务用不到，所以关掉。
 - **沙箱。** 官方 `sdk-minimal` 不加限制地执行 bash（它面向一次性容器）；这里改成 `workspace-write`。
@@ -111,7 +136,8 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 - **去掉 MCP 资源工具。** MCP 客户端会顺带加 3 个资源工具，这两个服务没有资源，所以关掉，省约 300 token。
 
 `patches/web.local.yml` 改了这些：
-- **端点和上下文。** 与上面相同的本地端点和上下文设置。
+- **端点和上下文。** 与上面相同的本地端点、上下文和默认推理强度（`dsv41 web --effort`）设置。
+- **Minimal agent。** 整段重写了这个预设，只改两处：压缩插件的摘要预算、人设里的分段写文件规则（与终端相同）。旧工具输出的裁剪用 Web 配置本来就有的那个。
 - **默认 agent。** 新会话默认用 Minimal agent；Standard、PTC 仍可在界面里选，但提示要大得多。
 - **不额外请求标题。** 关掉 LLM 生成会话标题，它会多发一个请求，挤掉服务端唯一的前缀缓存。
 - **遥测。** `DISABLED`。官方默认在你点评分或反馈时，会把会话前缀上传到 `dsh-otel-collector.deepseeksvc.com`。
@@ -138,5 +164,7 @@ DeepSeek Harness 还处在开发者预览阶段（官方说明会有不兼容变
 
 - **单请求、单会话缓存。** 服务端一次只处理一个请求，只保留一份会话缓存（另外最多保留两段共享的 system 前缀）。同时开两个 `dsv41`，或者终端和 Web 一起用，会互相排队并挤掉对方的会话缓存。
 - **带图对话只复用 system 前缀。** 见上面的速度表。
+- **长任务会被压缩。** 会话超过约 98K token 后，较早的内容只剩摘要（agent 需要细节时得重新读文件）；128K 窗口下每次压缩约 15 分钟（摘要请求要把被压缩的部分重新读一遍）。单步输出上限 16K token，被截断的工具调用不会执行。
+- **长任务期间别让 Mac 睡眠。** 合盖或睡眠时生成会停住（2026-11-28 那次长任务因此拖了 19 个小时），接电源并保持开盖。
 - **不能取消正在 prefill 的请求。** `Ctrl+C` 只能断开 harness，服务端要等这一步算完。
 - **`working_directory` 工具。** 它能把 agent 的当前目录切到工作区外，但写入仍然被沙箱拦在启动目录里（已测）。

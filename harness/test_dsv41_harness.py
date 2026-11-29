@@ -78,7 +78,7 @@ class LiveLog:
 
 
 class Runner:
-    def __init__(self, workspace: Path, effort: str, live: LiveLog):
+    def __init__(self, workspace: Path, effort: str, live: LiveLog, env: dict | None = None):
         self.ws, self.live = workspace, live
         self.cfg = DeepSeekHarnessConfig(
             dsh_home=HOME, cwd=str(workspace), profile="sdk-minimal", patches=(str(PATCH),),
@@ -87,7 +87,7 @@ class Runner:
             env={"DSH_TELEMETRY_MODE": "DISABLED", "DSH_PERMISSION_MODE": "workspace-write",
                  "DSV41_TOOLS_PYTHON": str(MODELS / "dsh" / "tools-venv" / "bin" / "python"),
                  "DSV41_TOOLS_SCRIPT": str(HERE / "dsv41_tools.py"), "DSV41_BROWSER": "1",
-                 "DSV41_BROWSER_PROFILE": str(MODELS / "dsh" / "browser-profile-test")},
+                 "DSV41_BROWSER_PROFILE": str(MODELS / "dsh" / "browser-profile-test"), **(env or {})},
         )
         self.h = DeepSeekHarness(self.cfg)
         self.h.start()
@@ -102,7 +102,7 @@ class Runner:
         blocks = [{"type": "text", "text": text}] + [
             {"type": "image", "data": base64.b64encode(p.read_bytes()).decode(), "mimeType": mimetypes.guess_type(p.name)[0] or "image/png"}
             for p in images]
-        calls, results, usage = [], [], []
+        calls, results, usage, compaction = [], [], [], []
 
         def on(n):
             ev = n.payload.get("event") if isinstance(n.payload, dict) else None
@@ -116,6 +116,8 @@ class Runner:
                 results.append(" ".join(b.get("text", "") for b in m.get("content") or [] if b.get("type") == "text")[:400])
             elif ev.get("type") == "assistant/message" and isinstance(d.get("usage"), dict):
                 usage.append(d["usage"])
+            elif str(ev.get("type", "")).startswith("compaction/"):
+                compaction.append({"type": ev["type"], "tokens": d.get("shadowedTokenCount"), "error": d.get("error")})
 
         self.live.mark()
         t0 = time.time()
@@ -123,7 +125,7 @@ class Runner:
         dt = time.time() - t0
         reqs = self.live.new_since_mark()
         return {"prompt": text, "final": r.final_response, "finish": r.finish_reason, "seconds": round(dt, 1),
-                "tool_calls": calls, "tool_results": results, "usage": usage,
+                "tool_calls": calls, "tool_results": results, "usage": usage, "compaction": compaction,
                 "requests": [{k: q.get(k) for k in ("prompt_tokens", "cached", "images", "generated", "ttft_s", "decode_tps", "elapsed_s")} for q in reqs]}
 
     def close(self):
@@ -212,6 +214,31 @@ def main() -> int:
                 check("memory: recall across turns", "4721" in d["final"], d)
         finally:
             r.close()
+        if not a.quick:
+            # 8. context compaction: a 16K window (4K output, 4K summary budget -> summarize above
+            #    8,192 tokens) and a task that reads five ~1.7K-token files into it; the agent must
+            #    still answer from the first file after the older history became a summary
+            src = (HERE.parent / "deepinfer_mac" / "engine.py").read_text()
+            for i, name in enumerate("abcde"):
+                body = src[i * 6000:(i + 1) * 6000]
+                if name == "a":
+                    body = "暗号：紫藤-5839\n" + body
+                if name == "e":
+                    body = body + "\n结尾数字：90417\n"
+                (ws / f"part_{name}.txt").write_text(body)
+            rc = Runner(ws, a.effort, live, env={"DSV41_CONTEXT": "16384", "DSV41_MAX_TOKENS": "4096", "DSV41_COMPACT_HEADROOM": "4096"})
+            try:
+                s = rc.session()
+                d = rc.turn(s, "依次读取当前目录下的 part_a.txt、part_b.txt、part_c.txt、part_d.txt、part_e.txt，每个文件单独用一次 cat。"
+                               "全部读完后只回答两行：part_a.txt 开头的暗号，part_e.txt 末尾的数字。")
+                kinds = [x["type"] for x in d["compaction"]]
+                failed = [x["error"] for x in d["compaction"] if x.get("error")]
+                acted = "compaction/summary" in kinds or "compaction/prune" in kinds  # one cat of all five gets pruned instead
+                check("compaction: 16K window, the session grows past 8,192 tokens and is compacted",
+                      acted and not failed and "5839" in d["final"] and "90417" in d["final"], d,
+                      f"events={kinds} errors={failed}")
+            finally:
+                rc.close()
 
     # net. web search, web_fetch, and the login-capable browser (a local site with a login wall; the
     #      test plays the user: once the browser shows the login page it "signs in" via /approve)

@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # dsv41 — DeepSeek-V4.1-Flash on this Mac, driven by DeepSeek Harness, from one command.
 #
-#   dsv41                     terminal agent in the current directory (starts the model server if needed)
+#   dsv41 [--effort E]        terminal agent in the current directory (starts the model server if needed)
 #   dsv41 -p "question"       one prompt, then exit            (all chat options: dsv41 chat --help)
 #   dsv41 --resume            continue the last session of this directory
-#   dsv41 web                 DeepSeek Harness browser UI (http://127.0.0.1:3080), Minimal agent by default
-#   dsv41 serve [--lossless] [--cache-gb N]   start only the model server (background)
-#   dsv41 stop | restart | status | log
+#   dsv41 web [--effort E]    DeepSeek Harness browser UI (http://127.0.0.1:3080), Minimal agent by default
+#   dsv41 serve [--lossless] [--cache-gb N] [--effort E]   start only the model server (background)
+#   dsv41 stop | restart [serve options] | status | log
 #   dsv41 test [--quick]      acceptance test of the whole stack
 #
+#   --effort E   reasoning effort: off (no thinking, fastest) | low (default) | high | max (think
+#                longer: better on hard tasks, but at ~10 tok/s minutes slower). Inside the agent:
+#                /effort E. For serve/restart it is the default of API requests that name no effort
+#                (without it the API default, high).
+#
 # Environment: DSV41_CACHE_GB (6-16, default: doctor's estimate from free memory), DSV41_MODE
-# (fast|lossless), DSV41_EFFORT (off|low|high|max, default low), DSV41_CONTEXT (65536),
-# DSV41_MAX_TOKENS (16384), DSV41_PORT (8000), DSH_PERMISSION_MODE (workspace-write).
+# (fast|lossless), DSV41_EFFORT (= --effort of the agent and web UI), DSV41_CONTEXT (context window
+# the agent plans for, 131072), DSV41_MAX_TOKENS (output cap of one model step, 16384),
+# DSV41_COMPACT_HEADROOM (compaction summary budget, default DSV41_CONTEXT/8), DSV41_PORT (8000),
+# DSH_PERMISSION_MODE (workspace-write).
 set -euo pipefail
 
 self="${BASH_SOURCE[0]}"
@@ -39,6 +46,7 @@ export NO_PROXY="127.0.0.1,localhost,::1${NO_PROXY:+,$NO_PROXY}" no_proxy="127.0
 
 say()  { printf '%s\n' "$*" >&2; }
 die()  { say "dsv41: $*"; exit 1; }
+check_effort() { case "${1:-}" in off|low|high|max) ;; *) die "--effort 只能是 off | low | high | max（收到：${1:-空}）" ;; esac; }
 up()   { curl -s --noproxy '*' --max-time 3 "$BASE/v1/models" 2>/dev/null | grep -q deepseek-flash; }
 pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
 server_pid() { cat "$RUN/server.pid" 2>/dev/null || true; }
@@ -47,23 +55,30 @@ mode_label() { case "$1" in lossless) echo "lossless（无损、确定性，约 
 [ -x "$PY_DSH" ] || die "缺少 DeepSeek Harness 环境 $DSH_ROOT/venv（见 $HARNESS/README.md 的安装一节）"
 [ -x "$PY_ENGINE" ] || die "缺少引擎环境 $ENGINE/.venv"
 
-start_server() {   # [--lossless|--fast] [--cache-gb N]
-  local mode="${DSV41_MODE:-fast}" cache="${DSV41_CACHE_GB:-}"
+start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
+  local mode="${DSV41_MODE:-fast}" cache="${DSV41_CACHE_GB:-}" effort=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --lossless) mode=lossless ;;
       --fast) mode=fast ;;
       --cache-gb) cache="$2"; shift ;;
       --cache-gb=*) cache="${1#*=}" ;;
+      --effort) check_effort "${2:-}"; effort="$2"; shift ;;
+      --effort=*) effort="${1#*=}"; check_effort "$effort" ;;
       *) die "serve: 未知参数 $1" ;;
     esac
     shift
   done
   if up; then
-    local running; running="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"
+    local running running_effort
+    running="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"
+    running_effort="$(cat "$RUN/server.effort" 2>/dev/null || true)"
     say "模型服务已在运行：${BASE}，$(mode_label "$running")"
     if [ "$running" != unknown ] && [ "$running" != "$mode" ] && [ -n "${DSV41_MODE_EXPLICIT:-}" ]; then
       say "  注意：你要的是 $mode 模式，切换请运行：dsv41 restart --$mode"
+    fi
+    if [ -n "$effort" ] && [ "$effort" != "$running_effort" ]; then
+      say "  注意：服务的默认推理强度是 ${running_effort:-high（API 默认）}，改成 $effort 请运行：dsv41 restart --effort $effort"
     fi
     return 0
   fi
@@ -79,7 +94,8 @@ start_server() {   # [--lossless|--fast] [--cache-gb N]
     fi
     awk -v c="$cache" 'BEGIN { exit !(c >= 6 && c <= 16) }' || die "--cache-gb 必须在 6–16 之间（当前 ${cache}）"
     local flag=(); [ "$mode" = lossless ] && flag=(--lossless)
-    say "启动模型服务：$(mode_label "$mode")，专家缓存 ${cache} GB，端口 $PORT"
+    [ -n "$effort" ] && flag+=(--effort "$effort")
+    say "启动模型服务：$(mode_label "$mode")，专家缓存 ${cache} GB，端口 $PORT${effort:+，API 请求默认推理强度 $effort}"
     say "  日志：$RUN/server.log"
     if pmset -g batt 2>/dev/null | grep -q "Battery Power"; then
       say "  提示：当前用电池。合盖会让 Mac 睡眠、服务中断；长时间使用请接电源并保持开盖。"
@@ -89,6 +105,7 @@ start_server() {   # [--lossless|--fast] [--cache-gb N]
         >"$RUN/server.log" 2>&1 ) &
     local pid=$!
     echo "$pid" >"$RUN/server.pid"; echo "$mode" >"$RUN/server.mode"; echo "$cache" >"$RUN/server.cache_gb"
+    if [ -n "$effort" ]; then echo "$effort" >"$RUN/server.effort"; else rm -f "$RUN/server.effort"; fi
     date +%s >"$RUN/server.started"
     nohup caffeinate -i -w "$pid" >/dev/null 2>&1 &   # no idle sleep while the server runs
     old="$pid"
@@ -124,6 +141,7 @@ status() {
   if up; then
     local started; started="$(cat "$RUN/server.started" 2>/dev/null || date +%s)"
     say "模型服务：运行中 ${BASE}，pid ${pid:-?}，$(mode_label "$(cat "$RUN/server.mode" 2>/dev/null)")，专家缓存 $(cat "$RUN/server.cache_gb" 2>/dev/null || echo ?) GB，已运行 $(( ($(date +%s) - started) / 60 )) 分钟"
+    [ -s "$RUN/server.effort" ] && say "  API 请求默认推理强度：$(cat "$RUN/server.effort")"
     [ -n "$pid" ] && pid_alive "$pid" && say "  内存（RSS）：$(ps -o rss= -p "$pid" | awk '{printf "%.1f GB", $1/1048576}')"
     say "  上一次请求：$(curl -s --noproxy '*' --max-time 3 "$BASE/stats")"
   elif pid_alive "$pid"; then
@@ -139,17 +157,20 @@ case "$cmd" in
   -*) cmd=chat ;;
   *) shift || true ;;
 esac
-split_server_args() {   # server flags -> sargs[], everything else -> rest[]
+split_server_args() {   # server flags -> sargs[], --effort -> DSV41_EFFORT, everything else -> rest[]
   sargs=(); rest=()
   while [ $# -gt 0 ]; do
     case "$1" in
       --lossless|--fast) sargs+=("$1"); export DSV41_MODE_EXPLICIT=1 ;;
       --cache-gb) sargs+=("$1" "${2:-}"); shift ;;
       --cache-gb=*) sargs+=("$1") ;;
+      --effort) check_effort "${2:-}"; export DSV41_EFFORT="$2"; shift ;;
+      --effort=*) check_effort "${1#*=}"; export DSV41_EFFORT="${1#*=}" ;;
       *) rest+=("$1") ;;
     esac
     shift
   done
+  if [ -n "${DSV41_EFFORT:-}" ]; then check_effort "$DSV41_EFFORT"; fi
 }
 
 case "$cmd" in
@@ -163,11 +184,12 @@ case "$cmd" in
     split_server_args "$@"
     start_server ${sargs[@]+"${sargs[@]}"}
     set -- ${rest[@]+"${rest[@]}"}
-    export DSV41_CONTEXT="${DSV41_CONTEXT:-65536}" DSV41_MAX_TOKENS="${DSV41_MAX_TOKENS:-16384}"
+    export DSV41_CONTEXT="${DSV41_CONTEXT:-131072}" DSV41_MAX_TOKENS="${DSV41_MAX_TOKENS:-16384}"
     # its own home: the web profile stores sessions zstd-compressed and refuses to start on a root
     # that holds the terminal agent's plain .jsonl sessions
     export DSH_HOME="${DSV41_WEB_HOME:-$DSH_ROOT/home-web}"
-    say "DeepSeek Harness Web UI（默认 Minimal agent）：工作目录 $(pwd)，打开下面带 token 的地址；Ctrl+C 退出"
+    export DSV41_EFFORT="${DSV41_EFFORT:-low}"
+    say "DeepSeek Harness Web UI（默认 Minimal agent，推理强度默认 $DSV41_EFFORT）：工作目录 $(pwd)，打开下面带 token 的地址；Ctrl+C 退出"
     exec "$DSH_ROOT/venv/bin/dsh" web --patch "$HARNESS/patches/web.local.yml" "$@"
     ;;
   serve)   [ $# -gt 0 ] && export DSV41_MODE_EXPLICIT=1; start_server "$@" ;;
@@ -176,6 +198,6 @@ case "$cmd" in
   status)  status ;;
   log|logs) exec tail -n 50 -f "$RUN/server.log" ;;
   test)    start_server; export DSV41_SERVER_MODE="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"; exec "$PY_DSH" "$HARNESS/test_dsv41_harness.py" "$@" ;;
-  help|-h|--help) sed -n '2,15p' "$self" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self" ;;
   *) die "未知命令 ${cmd}（dsv41 help）" ;;
 esac
