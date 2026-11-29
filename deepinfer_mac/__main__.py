@@ -108,7 +108,9 @@ def serve(a):
 
     from .server import create_app
 
-    uvicorn.run(create_app(_llm(a)), host=a.host, port=a.port, log_level="info")
+    if a.effort:
+        print(f"default reasoning effort for requests that name none: {a.effort}", flush=True)
+    uvicorn.run(create_app(_llm(a), default_effort=a.effort), host=a.host, port=a.port, log_level="info")
 
 
 def bench(a):
@@ -154,10 +156,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-mk", action="store_true", help="disable the fused decode kernels (reference MLX path)")
         if name == "chat":
             p.add_argument("--think", action="store_true")
-            p.add_argument("--effort", choices=["high", "max"], default=None, help="reasoning effort in thinking mode (API default: high = 75)")
+            p.add_argument("--effort", choices=["low", "high", "max"], default=None, help="reasoning effort in thinking mode (API default: high = 75)")
             p.add_argument("--temperature", type=float, default=1.0, help="model card: 1.0")
             p.add_argument("--max-tokens", type=int, default=2048)
         if name == "serve":
+            p.add_argument("--effort", choices=["off", "low", "high", "max"], default=None,
+                           help="reasoning effort for requests that name none (default: the API's high = 75; off = no thinking)")
             p.add_argument("--host", default="127.0.0.1")
             p.add_argument("--port", type=int, default=8000)
         if name == "bench":

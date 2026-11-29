@@ -10,6 +10,7 @@ state when its prompt extends it.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections.abc import AsyncIterator
 from time import time
@@ -45,6 +46,28 @@ PROTOCOLS = {
 }
 CONTEXT_LIMIT = 262144
 THINK_END_ID = 128822  # </think>
+# Where each protocol names the reasoning effort (deepseek-recipe); the value "none" turns thinking off.
+_EFFORT_FIELD = {"chat_completions": ("reasoning_effort",), "messages": ("output_config", "effort"), "responses": ("reasoning", "effort")}
+
+
+def apply_default_effort(protocol: str, body, effort: str | None):
+    """`serve --effort`: the reasoning effort of a request that names none (the API's own default is
+    high = 75). A request that sets an effort or turns thinking off is left alone; one that turns
+    thinking on without an effort gets the default unless the default is off."""
+    if not effort or not isinstance(body, dict):
+        return body
+    *parents, leaf = _EFFORT_FIELD[protocol]
+    holder = body.get(parents[0]) if parents else body
+    if isinstance(holder, dict) and holder.get(leaf) is not None:
+        return body
+    thinking = body.get("thinking")
+    thinking = thinking.get("type") if isinstance(thinking, dict) else None
+    if thinking == "disabled" or (thinking == "enabled" and effort == "off"):
+        return body
+    value = "none" if effort == "off" else effort
+    if not parents:
+        return {**body, leaf: value}
+    return {**body, parents[0]: {**(holder if isinstance(holder, dict) else {}), leaf: value}}
 
 
 def conversion_options() -> ConversionOptions:
@@ -96,7 +119,7 @@ def sampling_from(conv, n_prompt: int) -> SamplingParams:
     return sp
 
 
-def create_app(llm: LLM) -> FastAPI:
+def create_app(llm: LLM, default_effort: str | None = None) -> FastAPI:
     app = FastAPI(title="DeepInfer-Mac", version="0.1.0")
     tok = Tokenizer.from_file(str(llm.root / "tokenizer.json"))
     gate = threading.Lock()
@@ -201,8 +224,14 @@ def create_app(llm: LLM) -> FastAPI:
     def route(protocol: str):
         async def handler(request: Request) -> Response:
             req_t, _ = PROTOCOLS[protocol]
+            raw = await request.body()
+            if default_effort:
+                try:
+                    raw = json.dumps(apply_default_effort(protocol, json.loads(raw), default_effort)).encode()
+                except ValueError:
+                    pass  # not JSON: the request parser below reports it
             try:
-                req = req_t(await request.body())
+                req = req_t(raw)
             except ValueError as e:
                 return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error"}}, status_code=400)
             model = req.model or "deepseek-flash"

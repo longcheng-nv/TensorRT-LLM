@@ -55,3 +55,35 @@ def test_logprobs(client):
     lp = r.json()["choices"][0]["logprobs"]["content"]
     print(json.dumps(lp[0])[:300])
     assert len(lp) >= 1 and len(lp[0]["top_logprobs"]) == 3 and lp[0]["logprob"] <= 0
+
+
+@pytest.mark.parametrize("protocol, body, effort, want", [
+    ("chat_completions", {}, "low", (True, "low")),
+    ("chat_completions", {}, "off", (False, None)),
+    ("chat_completions", {"reasoning_effort": "max"}, "low", (True, "max")),  # the request's own effort wins
+    ("chat_completions", {"thinking": {"type": "disabled"}}, "high", (False, None)),
+    ("chat_completions", {"thinking": {"type": "enabled"}}, "off", (True, "high")),  # asked to think: API default
+    ("chat_completions", {"thinking": {"type": "enabled"}}, "low", (True, "low")),
+    ("chat_completions", {}, None, (True, "high")),  # no serve --effort: the API default
+    ("messages", {}, "low", (True, "low")),
+    ("messages", {}, "off", (False, None)),
+    ("messages", {"output_config": {"effort": "max"}}, "low", (True, "max")),
+    ("messages", {"thinking": {"type": "enabled"}}, "max", (True, "max")),
+    ("responses", {}, "max", (True, "max")),
+    ("responses", {}, "off", (False, None)),
+    ("responses", {"reasoning": {"effort": "low"}}, "high", (True, "low")),
+])
+def test_default_effort(protocol, body, effort, want):
+    """serve --effort fills in the effort of a request that names none, in each protocol's own field."""
+    from deepinfer_mac.server import PROTOCOLS, apply_default_effort, conversion_options
+
+    req = {"model": "deepseek-flash", **body}
+    if protocol == "responses":
+        req["input"] = "hi"
+    else:
+        req["messages"] = [{"role": "user", "content": "hi"}]
+    if protocol == "messages":
+        req["max_tokens"] = 8
+    req_t, _ = PROTOCOLS[protocol]
+    conv = req_t(json.dumps(apply_default_effort(protocol, req, effort)).encode()).convert(conversion_options()).conversation
+    assert (conv.thinking_mode, conv.reasoning_effort) == want
