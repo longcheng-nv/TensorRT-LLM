@@ -23,7 +23,7 @@ res = {True: [], False: []}
 for r in range(int(sys.argv[1]) if len(sys.argv) > 1 else 2):
     for on in (True, False) if r % 2 == 0 else (False, True):
         store.prefetch = orig if on else no_optional
-        llm._state = llm._snap = None
+        llm.reset()
         t = time.perf_counter()
         llm._prefill(ids, False)
         res[on].append(time.perf_counter() - t)

@@ -40,7 +40,7 @@ def setconf(name):
 
 data = {"cache_gb": cache, "configs": {n: ALL[n] for n in names}, "runs": []}
 for pi, prompt in enumerate(PROMPTS):
-    llm._state = llm._snap = None
+    llm.reset()
     ids, _ = llm.chat_prompt([{"role": "user", "content": prompt}])
     st, logits, _, _ = llm._prefill(ids, False)
     tok = int(np.argmax(np.array(logits[-1])))

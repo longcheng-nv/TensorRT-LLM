@@ -43,6 +43,6 @@ for name in CONF:
 outs = {}
 for k in (0, 3):
     M.MoE.OVERLAP, M.MoE.SPEC_K = True, k
-    llm._state = llm._snap = None
+    llm.reset()
     outs[k], _, _ = greedy(24)
 print("greedy tokens identical with and without speculation:", outs[0] == outs[3], f"({len(outs[0])} tokens)")

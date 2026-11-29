@@ -117,7 +117,7 @@ class Runner:
             elif ev.get("type") == "assistant/message" and isinstance(d.get("usage"), dict):
                 usage.append(d["usage"])
             elif str(ev.get("type", "")).startswith("compaction/"):
-                compaction.append({"type": ev["type"], "tokens": d.get("shadowedTokenCount"), "error": d.get("error")})
+                compaction.append({"type": ev["type"], "tokens": d.get("shadowedTokenCount"), "error": d.get("error"), "usage": d.get("usage")})
 
         self.live.mark()
         t0 = time.time()
@@ -139,13 +139,15 @@ def lines(p: Path) -> list[str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true", help="chat + file + image checks only")
-    ap.add_argument("--only", choices=["agent", "net", "term", "web"],
-                    help="one group: agent (SDK checks 1-7), net (search / fetch / login browser), term (dsv41 -p, @), web (UI boot)")
+    ap.add_argument("--only", choices=["agent", "net", "term", "web", "compact"],
+                    help="one group: agent (SDK checks 1-7), net (search / fetch / login browser), term (dsv41 -p, @), "
+                         "web (UI boot), compact (context compaction in a 16K window)")
     ap.add_argument("--effort", default="low")
     a = ap.parse_args()
-    want = {g: a.only in (None, g) for g in ("agent", "net", "term", "web")}
+    want = {g: a.only in (None, g) for g in ("agent", "net", "term", "web", "compact")}
     want["net"] = want["net"] and not a.quick
     want["web"] = want["web"] and not a.quick
+    want["compact"] = want["compact"] and not a.quick
 
     results: list[dict] = []
     log_dir = MODELS / "logs" / "dsh"
@@ -214,31 +216,42 @@ def main() -> int:
                 check("memory: recall across turns", "4721" in d["final"], d)
         finally:
             r.close()
-        if not a.quick:
-            # 8. context compaction: a 16K window (4K output, 4K summary budget -> summarize above
-            #    8,192 tokens) and a task that reads five ~1.7K-token files into it; the agent must
-            #    still answer from the first file after the older history became a summary
-            src = (HERE.parent / "deepinfer_mac" / "engine.py").read_text()
-            for i, name in enumerate("abcde"):
-                body = src[i * 6000:(i + 1) * 6000]
-                if name == "a":
-                    body = "暗号：紫藤-5839\n" + body
-                if name == "e":
-                    body = body + "\n结尾数字：90417\n"
-                (ws / f"part_{name}.txt").write_text(body)
-            rc = Runner(ws, a.effort, live, env={"DSV41_CONTEXT": "16384", "DSV41_MAX_TOKENS": "4096", "DSV41_COMPACT_HEADROOM": "4096"})
-            try:
-                s = rc.session()
-                d = rc.turn(s, "依次读取当前目录下的 part_a.txt、part_b.txt、part_c.txt、part_d.txt、part_e.txt，每个文件单独用一次 cat。"
-                               "全部读完后只回答两行：part_a.txt 开头的暗号，part_e.txt 末尾的数字。")
-                kinds = [x["type"] for x in d["compaction"]]
-                failed = [x["error"] for x in d["compaction"] if x.get("error")]
-                acted = "compaction/summary" in kinds or "compaction/prune" in kinds  # one cat of all five gets pruned instead
-                check("compaction: 16K window, the session grows past 8,192 tokens and is compacted",
-                      acted and not failed and "5839" in d["final"] and "90417" in d["final"], d,
-                      f"events={kinds} errors={failed}")
-            finally:
-                rc.close()
+
+    # compact. context compaction (compaction-basic) in a 16K window: 4K output and a 4K summary budget leave a
+    #          threshold of 8,192 tokens. Five turns read one ~1.6K-token file each -- 6,000 chars, under the
+    #          tool-result pruner's 8,192, so only a summary can shrink the session (one command reading several files
+    #          would be pruned instead). Past the threshold the earlier turns are summarized; the summary request
+    #          repeats them, so the server restores the state where the last repeated answer ended (boundary snapshot)
+    #          instead of prefilling them again. The last turn must still answer from the first file.
+    if want["compact"]:
+        src = (HERE.parent / "deepinfer_mac" / "engine.py").read_text()
+        for i, name in enumerate("abcde"):
+            body = src[i * 6000:(i + 1) * 6000]
+            if name == "a":
+                body = "暗号：紫藤-5839\n" + body
+            if name == "e":
+                body = body + "\n结尾数字：90417\n"
+            (ws / f"part_{name}.txt").write_text(body)
+        rc = Runner(ws, a.effort, live, env={"DSV41_CONTEXT": "16384", "DSV41_MAX_TOKENS": "4096", "DSV41_COMPACT_HEADROOM": "4096"})
+        try:
+            s = rc.session()
+            turns = [rc.turn(s, f"用 cat 读取当前目录下的 part_{name}.txt。读完只回答“读完了”。") for name in "abcde"]
+            d = rc.turn(s, "part_a.txt 开头的暗号是什么？part_e.txt 末尾的数字是什么？只回答这两个。")
+            turns.append(d)
+            events = [x for t in turns for x in t["compaction"]]
+            kinds = [x["type"] for x in events]
+            failed = [x["error"] for x in events if x.get("error")]
+            summaries = [x for x in events if x["type"] == "compaction/summary"]
+            cached = [(x.get("usage") or {}).get("cacheReadTokens") or 0 for x in summaries]
+            # the system prompt and tools are ~1,600 tokens: a summary request that reused more restored a boundary
+            reused = bool(cached) and all(n > 2500 for n in cached)
+            d["seconds"] = round(sum(t["seconds"] for t in turns), 1)
+            d["requests"] = [q for t in turns for q in t["requests"]]
+            check("compaction: a 16K-window session past 8,192 tokens is summarized; the summary request reuses the cache",
+                  bool(summaries) and not failed and reused and "5839" in d["final"] and "90417" in d["final"], d,
+                  f"events={kinds} errors={failed} summary_cached={cached} summary_usage={[x.get('usage') for x in summaries]}")
+        finally:
+            rc.close()
 
     # net. web search, web_fetch, and the login-capable browser (a local site with a login wall; the
     #      test plays the user: once the browser shows the login page it "signs in" via /approve)

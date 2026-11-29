@@ -7,14 +7,17 @@ Single-sequence, Mac-sized version of what DeepInfer does on a GPU cluster:
   * chunked, expert-major prefill and prefix reuse across calls (multi-turn chat pays only for
     the new tokens), plus shared-prefix anchors: a new conversation that starts with a system prompt
     seen before (DeepSeek Harness: ~1,500 tokens of instructions and tool definitions) restores the
-    state after it and prefills only the rest (`_from_anchor`).
+    state after it and prefills only the rest (`_from_anchor`), and boundary snapshots: a prompt that
+    repeats only the leading part of the conversation (DeepSeek Harness's context-compaction summary
+    request) restores the state at the latest step boundary inside it (`_bound_add`).
   * structured output (regex / JSON schema / EBNF / JSON object) via xgrammar.
   * DSpark speculative decoding (engine/dspark.py), opt-in.
 
 Environment knobs mirror DeepInfer's names where one exists:
   DEEPINFER_YOCO_PREFILL_KEEP_TOKENS (140), DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE (compact|off),
   DEEPINFER_ENABLE_MTP_VARLEN (0), DEEPINFER_USE_NEXTN_DECODE (5).
-Local: DEEPINFER_PREFIX_ANCHOR (1 = on), DEEPINFER_PREFIX_ANCHOR_MIN (512 tokens).
+Local: DEEPINFER_PREFIX_ANCHOR (1 = on), DEEPINFER_PREFIX_ANCHOR_MIN (512 tokens), DEEPINFER_BOUNDARY_KEEP
+(48 boundary snapshots; each pins its 40 layers' window KV, 5 MiB: 240 MiB in all).
 """
 
 from __future__ import annotations
@@ -235,6 +238,18 @@ class LLM:
     PREFIX_ANCHOR = os.environ.get("DEEPINFER_PREFIX_ANCHOR", "1") != "0"
     ANCHOR_MIN = int(os.environ.get("DEEPINFER_PREFIX_ANCHOR_MIN", "512"))  # shorter shared prefixes are not kept
     ANCHOR_KEEP = 2  # anchors kept, most recently used first (one per distinct system prompt)
+    # Boundary snapshots (_bound_add): the live state is snapshotted where each prompt's last BOUND_TAIL tokens start
+    # and where each generation ends; the most recent BOUND_KEEP are kept (each pins 40 window rings, 128 x 512 bf16: 5 MiB).
+    BOUND_KEEP = int(os.environ.get("DEEPINFER_BOUNDARY_KEEP", "48"))
+    # The tail is fed with the prompt's final forward: 1 token, as before boundary snapshots, is free (the body is one
+    # pass, the last token a fused decode step). A snapshot right before a message's end would need 6 (the generation
+    # prefix <｜Assistant｜><think> plus the message's last tokens, which tokenize differently when the next prompt
+    # appends another message to the same turn: a tool result's closing ">" and the "\n\n" after it become ">ĊĊ"),
+    # but the tail then takes a second pass over every layer's experts: +2.2 s an agent step at 8 GiB
+    # (mac-deploy-tests/mk/bench_boundary_tail.py). The generation-end snapshots cover that case instead: a request
+    # that repeats the conversation up to the end of a tool result restores the end of the answer before it and
+    # prefills that one tool result again.
+    BOUND_TAIL = int(os.environ.get("DEEPINFER_BOUNDARY_TAIL", "1"))
 
     def __init__(
         self,
@@ -274,7 +289,8 @@ class LLM:
 
             self.dspark = DSpark(args, self.weights, self.model)
         self._state: SeqState | None = None
-        self._snap = None  # (snapshot, its tokens, the state it belongs to)
+        self._bounds: list = []  # [(token count, snapshot, kind)] of _bounds_st, oldest first, see _bound_add
+        self._bounds_st: SeqState | None = None
         self._anchors: list = []  # [(snapshot, its tokens, the state it belongs to)], see _from_anchor
         self._anchor_seen: list[int] = []  # hashes of prefixes that started a conversation once, most recent first
         self._user_id = self.tokenizer.token_to_id("<｜User｜>")
@@ -286,26 +302,83 @@ class LLM:
         """Feed `prompt`, reusing earlier work. Returns (state, last logits, main hidden or None,
         number of reused tokens).
 
-        Reuse points: the live sequence when the new prompt extends it, a snapshot taken one token
-        before the previous prompt's end (DeepInfer stores its cache the same way; the API template
-        drops a turn's reasoning from the next prompt, so in thinking mode a follow-up turn diverges
-        right after the previous prompt's last token -- the snapshot still matches), and for a new
-        conversation a shared-prefix anchor (_from_anchor)."""
+        Reuse points: the live sequence when the new prompt extends it; else the longest boundary
+        snapshot whose tokens begin the prompt (_bound_add) -- e.g. a follow-up turn whose template
+        drops the previous turn's reasoning (it diverges right after the previous prompt's last
+        token; DeepInfer keeps its cache the same way), or a context-compaction summary request (the
+        conversation's leading part plus an instruction); for a new conversation a shared-prefix
+        anchor (_from_anchor), when it is longer.
+
+        The prompt's last BOUND_TAIL tokens go into its final forward; the state before them is a
+        boundary snapshot."""
         st, reused = self._state, 0
-        snap = self._snap
         if st is not None and len(st.tokens) < len(prompt) and prompt[: len(st.tokens)] == st.tokens:
             start = reused = len(st.tokens)
-        elif snap is not None and len(snap[1]) < len(prompt) and prompt[: len(snap[1])] == snap[1]:
-            st = snap[2]
-            st.restore(snap[0])
-            start = reused = len(snap[1])
         else:
-            st, start, reused = self._from_anchor(prompt)
-        self._feed(st, prompt[start:-1])
-        self._snap = (st.snapshot(), list(prompt[:-1]), st)
-        out = self.model.forward(st, prompt[-1:], want_hidden=want_hidden)
+            j = self._best_bound(prompt)
+            _, a = self._matching_anchor(prompt)
+            if j is not None and self._bounds[j][0] >= (len(a[1]) if a is not None else 0):
+                st, (start, snap, _) = self._bounds_st, self._bounds[j]
+                self._restore(st, snap, start)
+                reused = start
+            else:
+                st, start, reused = self._from_anchor(prompt)
+        b = max(start, len(prompt) - self.BOUND_TAIL)
+        self._feed(st, prompt[start:b])
+        self._bound_add(st, "prompt")
+        self.model.prefilling = True
+        try:
+            out = self.model.forward(st, prompt[b:], want_hidden=want_hidden)
+        finally:
+            self.model.prefilling = False
         logits, hidden = out if want_hidden else (out, None)
         return st, logits, hidden, reused
+
+    # -- boundary snapshots
+
+    def _bound_add(self, st: SeqState, kind: str):
+        """Snapshot `st` as it stands (its first len(st.tokens) tokens) for prompts that repeat only part of this
+        conversation. Snapshots of one state, oldest first: every one is a prefix of st.tokens, as a rewind drops
+        those past it (_rewound). Taken before each prompt's tail and after each generation. DeepSeek Harness's
+        compaction summary request repeats system, tools and the conversation up to the end of a tool result or of
+        an answer, then adds the summary instruction (to the same user turn, after a tool result): it restores the
+        end of the last answer it repeats and prefills the one tool result after it plus the instruction, instead
+        of the whole part it repeats (~80K tokens, 10 min, at a 128K window). Only the newest prompt snapshot is
+        kept (`kind` "prompt"): it ends inside the generation prefix, which no later request repeats except a
+        follow-up to that very prompt; generation-end snapshots ("gen") are what such summary requests restore."""
+        if st is not self._bounds_st:
+            self._bounds, self._bounds_st = [], st
+        n = len(st.tokens)
+        if self._bounds and self._bounds[-1][0] >= n:
+            return
+        if kind == "prompt":
+            self._bounds = [b for b in self._bounds if b[2] != "prompt"]
+        self._bounds.append((n, st.snapshot(), kind))
+        del self._bounds[: max(0, len(self._bounds) - max(1, self.BOUND_KEEP))]
+
+    def _best_bound(self, prompt: list[int]) -> int | None:
+        """Index of the longest boundary snapshot whose tokens begin `prompt` and leave at least one token to feed."""
+        toks, lo, hi, best = getattr(self._bounds_st, "tokens", None), 0, len(self._bounds) - 1, None
+        while toks is not None and lo <= hi:  # the snapshots' prefixes are nested: binary search over them
+            mid = (lo + hi) // 2
+            n = self._bounds[mid][0]
+            if n < len(prompt) and prompt[:n] == toks[:n]:
+                best, lo = mid, mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    def _restore(self, st: SeqState, snap: dict, n: int):
+        """Rewind `st` to `snap`, a snapshot of its first n tokens. restore() hands the snapshot's rings to the state
+        and the forward pass rebinds their arrays (Ring.kv, Ring.pos): copies keep the snapshot restorable."""
+        st.restore({**snap, "rings": [r.copy() for r in snap["rings"]], "mtp_rings": [r.copy() for r in snap["mtp_rings"]]})
+        self._rewound(st, n)
+
+    def _rewound(self, st: SeqState, n: int):
+        """`st` was cut back to n tokens: what follows will be overwritten, so its snapshots and anchors past n go."""
+        if st is self._bounds_st:
+            self._bounds = [b for b in self._bounds if b[0] <= n]
+        self._anchors = [a for a in self._anchors if a[2] is not st or len(a[1]) <= n]
 
     def _feed(self, st: SeqState, body: list[int]):
         """Prefill `body` into `st` in chunks. The last chunk carries at least keep_tokens and replays the
@@ -367,11 +440,7 @@ class LLM:
         if a is not None:
             snap, toks, st = a
             self._anchors.insert(0, self._anchors.pop(j))
-            if self._snap is not None and self._snap[2] is st:
-                self._snap = None  # rewinding the state below it invalidates that snapshot
-            # restore() hands the snapshot's rings to the state and the forward pass writes into them (Ring.pos):
-            # copies keep the anchor reusable
-            st.restore({**snap, "rings": [r.copy() for r in snap["rings"]], "mtp_rings": [r.copy() for r in snap["mtp_rings"]]})
+            self._restore(st, snap, len(toks))
             st.tokens[:] = toks  # a prompt with images marks the tokens it fed as -1
             return st, len(toks), len(toks)
         st = self.model.new_state()
@@ -394,6 +463,8 @@ class LLM:
         from .model.vision import expand_images
 
         st, start, reused = self._from_anchor(prompt)
+        if st is self._bounds_st:  # its tokens become -1 below: no text prompt matches its snapshots again
+            self._bounds, self._bounds_st = [], None
         toks, types, inputs = expand_images(prompt[start:], images, self.args)
         replay = max(0, len(toks) - self.keep_tokens) if self.bounded_replay else None
         self.model.prefilling = True
@@ -435,6 +506,8 @@ class LLM:
                 yield out
         finally:
             self._state = st
+            if not images:
+                self._bound_add(st, "gen")  # the generation's end: a later prompt may repeat the conversation up to here
             io = self.weights.experts.stats
             dt = time.perf_counter() - t1
             self.last_stats = {
@@ -489,23 +562,24 @@ class LLM:
 
     def cached_prefix_len(self, prompt: list[int]) -> int:
         """Prompt tokens the next stream() of `prompt` will not prefill (the servers' cached-token count)."""
+        n = 0
         if self.args.image_token_id not in prompt:  # prompts with images reuse anchors only (_prefill_vl)
-            st, snap = self._state, self._snap
+            st = self._state
             if st is not None and len(st.tokens) < len(prompt) and prompt[: len(st.tokens)] == st.tokens:
                 return len(st.tokens)
-            if snap is not None and len(snap[1]) < len(prompt) and prompt[: len(snap[1])] == snap[1]:
-                return len(snap[1])
+            j = self._best_bound(prompt)
+            n = 0 if j is None else self._bounds[j][0]
         _, a = self._matching_anchor(prompt)
-        return len(a[1]) if a is not None else 0
+        return max(n, len(a[1]) if a is not None else 0)
 
     def reset(self):
-        """Forget every reusable state: the live one, the snapshot and the shared-prefix anchors."""
+        """Forget every reusable state: the live one, the boundary snapshots and the shared-prefix anchors."""
         self._state = None
-        self._snap = None
+        self._bounds, self._bounds_st = [], None
         self._anchors = []
         self._anchor_seen = []
 
     def close(self):
         self._state = None
-        self._snap = None
+        self._bounds, self._bounds_st = [], None
         self._anchors = []

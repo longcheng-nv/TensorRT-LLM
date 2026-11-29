@@ -60,14 +60,14 @@ def test_prefix_reuse_and_generate(setup):
     out2 = [o.token_id for o in llm.stream(p2, sp)]
     assert llm.last_stats["reused_tokens"] == len(p) + len(out1) - 1  # the final token is never fed
     m = llm.model
+    tail = llm.BOUND_TAIL
     st = m.new_state()
-    m.forward(st, p[:-1])  # prefill = prompt body, then its last token (the snapshot point)
-    m.forward(st, p[-1:])
+    m.forward(st, p[:-tail])  # prefill = prompt body (the boundary snapshot point), then its tail in one forward
+    m.forward(st, p[-tail:])
     for t in out1[:-1]:
         m.forward(st, [t])
-    rest = p2[len(st.tokens):]
-    m.forward(st, rest[:-1])
-    logits = m.forward(st, rest[-1:])
+    rest = p2[len(st.tokens):]  # 3 tokens past the live state: fewer than the tail, so one final forward
+    logits = m.forward(st, rest)
     manual = [int(np.argmax(np.array(logits[-1])))]
     print("reuse", out2[:1], "manual", manual, llm.last_stats)
     assert out2[:1] == manual
@@ -117,9 +117,9 @@ def test_byte_saver_knobs(setup):
 
 def test_snapshot_reuse_when_history_diverges(setup):
     """Thinking-mode follow-ups drop the previous reasoning from the prompt, so the new prompt
-    diverges right after the old prompt's last token. The snapshot (one token before the old
-    prompt's end) must be reused, and restoring it -- after generation moved the state on -- must
-    reproduce exactly the state built by hand with the same chunking (rings, compressor tails,
+    diverges right after the old prompt's last tokens. The boundary snapshot (BOUND_TAIL tokens before
+    the old prompt's end) must be reused, and restoring it -- after generation moved the state on --
+    must reproduce exactly the state built by hand with the same chunking (rings, compressor tails,
     engram history all rolled back)."""
     _, llm = setup
     llm.reset()
@@ -128,12 +128,13 @@ def test_snapshot_reuse_when_history_diverges(setup):
     list(llm.stream(p, sp))
     p2 = p[:-1] + [777, 888, 999]  # shares only p[:-1] with the previous prompt
     st, logits, _, reused = llm._prefill(p2, want_hidden=False)
-    assert reused == len(p) - 1
+    cut = len(p) - llm.BOUND_TAIL
+    assert reused == cut
     m = llm.model
     ref = m.new_state()
-    m.forward(ref, p[:-1])  # same chunking: old body, new body, new last token
-    m.forward(ref, [777, 888])
-    ref_logits = m.forward(ref, [999])
+    m.forward(ref, p[:cut])  # same chunking: old body, new body up to the new tail, the new tail
+    m.forward(ref, p2[cut : len(p2) - llm.BOUND_TAIL])
+    ref_logits = m.forward(ref, p2[len(p2) - llm.BOUND_TAIL :])
     a, b = np.array(logits[-1]), np.array(ref_logits[-1])
     print("snapshot restore vs hand-built: max abs diff", float(np.abs(a - b).max()))
     assert np.allclose(a, b, atol=1e-4) and int(a.argmax()) == int(b.argmax())
@@ -168,9 +169,11 @@ def test_shared_prefix_anchor(setup):
             st, logits, _, reused = llm._prefill(b, want_hidden=False)
             assert reused == len(prefix)
             ref = m.new_state()
-            m.forward(ref, prefix)  # same chunking: anchor, rest of the body, last token
-            m.forward(ref, b[len(prefix):-1])
-            ref_logits = m.forward(ref, b[-1:])
+            m.forward(ref, prefix)  # same chunking: anchor, rest of the body (none: 6 tokens follow), the tail
+            cut = max(len(prefix), len(b) - llm.BOUND_TAIL)
+            if cut > len(prefix):
+                m.forward(ref, b[len(prefix) : cut])
+            ref_logits = m.forward(ref, b[cut:])
             x, y = np.array(logits[-1]), np.array(ref_logits[-1])
             print(f"anchor restore #{seed - 21} vs hand-built: max abs diff", float(np.abs(x - y).max()))
             assert np.allclose(x, y, atol=1e-4) and int(x.argmax()) == int(y.argmax())
@@ -194,14 +197,62 @@ def test_chunked_bounded_prefill_matches_hand_built(setup):
         assert reused == 0
         m = llm.model
         ref = m.new_state()
-        body = p[:-1]  # 60 tokens -> chunks of 20, 20, 20 (the last keeps >= 8 for the decoder)
+        body = p[: -llm.BOUND_TAIL]  # 55 tokens -> chunks of 20, 20, 15 (the last keeps >= 8 for the decoder)
         m.forward(ref, body[:20], replay_from=20)
         m.forward(ref, body[20:40], replay_from=20)
-        m.forward(ref, body[40:], replay_from=12)
-        ref_logits = m.forward(ref, p[-1:])
+        m.forward(ref, body[40:], replay_from=7)
+        ref_logits = m.forward(ref, p[-llm.BOUND_TAIL :])  # the tail: one full forward
         x, y = np.array(logits[-1]), np.array(ref_logits[-1])
         print("chunked bounded prefill vs hand-built: max abs diff", float(np.abs(x - y).max()))
         assert np.allclose(x, y, atol=1e-4) and int(x.argmax()) == int(y.argmax())
     finally:
         llm.bounded_replay, llm.keep_tokens, llm.prefill_chunk = saved
         llm.reset()
+
+
+def test_boundary_snapshot_for_a_partial_repeat(setup):
+    """DeepSeek Harness's compaction summary request repeats the conversation up to the end of an earlier tool
+    result -- whose last token re-tokenizes, merged with the "\\n\\n" before the instruction appended to the same
+    user turn -- and adds the summary instruction. It must restore the snapshot taken where the answer before that
+    tool result ended (the end of that request's generation) and prefill only the tool result and instruction;
+    the result equals the state built by hand with the conversation's own chunking. Restoring drops the snapshots
+    past it; the snapshot stays restorable after decoding moved the restored state on."""
+    _, llm = setup
+    llm.reset()
+    tail = llm.BOUND_TAIL
+    rng = np.random.default_rng(41)
+    sp = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    gen_prefix = [128804, 128821]  # <｜Assistant｜><think>, as a chat prompt ends
+    p1 = rng.integers(100, 120000, size=40).tolist() + gen_prefix
+    out1 = [o.token_id for o in llm.stream(p1, sp)]
+    tool2 = rng.integers(100, 120000, size=30).tolist()
+    p2 = p1 + out1 + tool2 + gen_prefix  # step 2: the answer (a tool call), its result, the generation prefix
+    out2 = [o.token_id for o in llm.stream(p2, sp)]
+    p3 = p2 + out2 + rng.integers(100, 120000, size=30).tolist() + gen_prefix  # step 3
+    list(llm.stream(p3, sp))
+    ends = [len(p) + 3 for p in (p1, p2, p3)]  # where each generation ended (the last sampled token is not fed)
+    # one snapshot per generation end, and only the newest prompt's (before its tail)
+    assert [(n, k) for n, _, k in llm._bounds] == [(ends[0], "gen"), (ends[1], "gen"), (len(p3) - tail, "prompt"), (ends[2], "gen")]
+    n1 = ends[0]
+    m = llm.model
+    for attempt in range(2):
+        instruction = np.random.default_rng(50 + attempt).integers(100, 120000, size=12).tolist()
+        summary = p2[: n1 + 1 + len(tool2) - 1] + [99999] + instruction  # ..., tool2 with its last token re-tokenized
+        assert llm.cached_prefix_len(summary) == n1
+        st, logits, _, reused = llm._prefill(summary, want_hidden=False)
+        assert reused == n1
+        if attempt == 0:  # the snapshots past the rewind are gone; the summary prompt's own boundary is new
+            assert [n for n, _, _ in llm._bounds] == [n1, len(summary) - tail]
+        ref = m.new_state()  # how request 1 built the state, then the summary prompt
+        m.forward(ref, p1[:-tail])
+        m.forward(ref, p1[-tail:])
+        for t in out1[:-1]:
+            m.forward(ref, [t])
+        m.forward(ref, summary[n1:-tail])
+        ref_logits = m.forward(ref, summary[-tail:])
+        x, y = np.array(logits[-1]), np.array(ref_logits[-1])
+        print(f"boundary restore #{attempt} vs hand-built: max abs diff", float(np.abs(x - y).max()))
+        assert np.allclose(x, y, atol=1e-4) and int(x.argmax()) == int(y.argmax())
+        llm._state = st
+        list(llm.stream(summary + [7, 8], sp))  # decode moves the restored state on before the next restore
+    llm.reset()
