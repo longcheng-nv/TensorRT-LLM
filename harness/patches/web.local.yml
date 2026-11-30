@@ -113,6 +113,9 @@
               headroomTokens: !!js >-
                 Number(process.env.DSV41_COMPACT_HEADROOM ??
                 Math.floor(Number(process.env.DSV41_CONTEXT ?? 131072) / 8))
+              retainTokens: !!js >-
+                Math.min(32768, Math.floor((Number(process.env.DSV41_CONTEXT ?? 131072) -
+                Number(process.env.DSV41_MAX_TOKENS ?? 16384)) * 0.16))
           - id: command-compact
             name: '@deepseek-ai/dsh-command-compact'
       - id: persistent-shell

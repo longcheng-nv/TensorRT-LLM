@@ -43,13 +43,18 @@
 # warning and never compacted -- sessions grew past the window. Headroom = window / 8, which is also
 # the summary's output cap: before a model step over the threshold, old tool outputs are cut first
 # (pruner below), then the older history is summarized by the model itself and the newest ~16% of
-# the window stays verbatim. 64K window + 16K output: threshold 40,960; 128K: 98,304.
+# the window stays verbatim, at most 32K (the retained part is prefilled again after a summary: 16% of a 1M
+# window would be 165K tokens, ~20 min). 64K window + 16K output: threshold 40,960; 128K: 98,304 (18K
+# kept); 256K: 209,715; 1M: 838,860 (32K kept).
 - id: compaction-basic
   name: '@deepseek-ai/dsh-compaction-basic'
   config:
     headroomTokens: !!js >-
       Number(process.env.DSV41_COMPACT_HEADROOM ??
       Math.floor(Number(process.env.DSV41_CONTEXT ?? 131072) / 8))
+    retainTokens: !!js >-
+      Math.min(32768, Math.floor((Number(process.env.DSV41_CONTEXT ?? 131072) -
+      Number(process.env.DSV41_MAX_TOKENS ?? 16384)) * 0.16))
 
 # The first, cheap step under pressure (as in the web profile): tool outputs over 8,192 chars keep
 # their first 4,096 and last 1,024 chars; a summary runs only if that is not enough.

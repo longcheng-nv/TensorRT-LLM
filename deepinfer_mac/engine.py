@@ -9,7 +9,10 @@ Single-sequence, Mac-sized version of what DeepInfer does on a GPU cluster:
     seen before (DeepSeek Harness: ~1,500 tokens of instructions and tool definitions) restores the
     state after it and prefills only the rest (`_from_anchor`), and boundary snapshots: a prompt that
     repeats only the leading part of the conversation (DeepSeek Harness's context-compaction summary
-    request) restores the state at the latest step boundary inside it (`_bound_add`).
+    request) restores the state at the latest step boundary inside it (`_bound_add`); and, with a KV
+    directory (DEEPINFER_KV_DIR), session states on SSD: the live conversation is saved before another one
+    replaces it, before a rewind cuts off a long tail and at shutdown, and loaded when a prompt continues it
+    (kvstore.py) -- a 1M-token conversation comes back in seconds instead of hours of prefill.
   * structured output (regex / JSON schema / EBNF / JSON object) via xgrammar.
   * DSpark speculative decoding (engine/dspark.py), opt-in.
 
@@ -17,7 +20,8 @@ Environment knobs mirror DeepInfer's names where one exists:
   DEEPINFER_YOCO_PREFILL_KEEP_TOKENS (140), DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE (compact|off),
   DEEPINFER_ENABLE_MTP_VARLEN (0), DEEPINFER_USE_NEXTN_DECODE (5).
 Local: DEEPINFER_PREFIX_ANCHOR (1 = on), DEEPINFER_PREFIX_ANCHOR_MIN (512 tokens), DEEPINFER_BOUNDARY_KEEP
-(48 boundary snapshots; each pins its 40 layers' window KV, 5 MiB: 240 MiB in all).
+(48 boundary snapshots; each pins its 40 layers' window KV, 5 MiB: 240 MiB in all), DEEPINFER_KV_DIR (unset = no
+SSD store), DEEPINFER_KV_DISK_GB (20), DEEPINFER_KV_DISK_MIN (4096 tokens: shorter states are not saved).
 """
 
 from __future__ import annotations
@@ -250,6 +254,11 @@ class LLM:
     # that repeats the conversation up to the end of a tool result restores the end of the answer before it and
     # prefills that one tool result again.
     BOUND_TAIL = int(os.environ.get("DEEPINFER_BOUNDARY_TAIL", "1"))
+    # Session states on SSD (kvstore.py): off unless a directory is given.
+    KV_DIR = os.environ.get("DEEPINFER_KV_DIR", "")
+    KV_DISK_GB = float(os.environ.get("DEEPINFER_KV_DISK_GB", "20"))
+    KV_DISK_MIN = int(os.environ.get("DEEPINFER_KV_DISK_MIN", "4096"))  # a shorter state is cheap to prefill again
+    KV_DISK_GAIN = 1024  # load from disk only when it covers this many more tokens than memory does
 
     def __init__(
         self,
@@ -261,6 +270,7 @@ class LLM:
         speculative: bool | None = None,
         draft_len: int | None = None,
         moe_topk: int | None = None,
+        kv_dir: str | Path | None = None,
     ):
         self.root = root = Path(model).expanduser()
         mx.set_cache_limit(1 << 30)  # freed buffers go back to macOS instead of MLX's cache
@@ -295,6 +305,14 @@ class LLM:
         self._anchor_seen: list[int] = []  # hashes of prefixes that started a conversation once, most recent first
         self._user_id = self.tokenizer.token_to_id("<｜User｜>")
         self.last_stats: dict = {}
+        kv_dir = self.KV_DIR if kv_dir is None else kv_dir
+        self.kv_store = None
+        if kv_dir:
+            from .kvstore import KVStore
+
+            self.kv_store = KVStore(Path(kv_dir).expanduser(), int(self.KV_DISK_GB * 2**30))
+        self._kv_saved = None  # (state, token count) last written to the store
+        self._kv_event: dict | None = None  # what the store did for the current request (in last_stats)
 
     # -- prefill
 
@@ -316,12 +334,22 @@ class LLM:
             start = reused = len(st.tokens)
         else:
             j = self._best_bound(prompt)
+            n_bound = 0 if j is None else self._bounds[j][0]
             _, a = self._matching_anchor(prompt)
-            if j is not None and self._bounds[j][0] >= (len(a[1]) if a is not None else 0):
+            n_anchor = len(a[1]) if a is not None else 0
+            e, n_disk = self._kv_match(prompt)
+            if e is not None and n_disk >= max(n_bound, n_anchor) + self.KV_DISK_GAIN:
+                self._persist()  # the live conversation is about to be replaced: keep it
+                st, start = self._kv_load(e, n_disk), n_disk
+                reused = start
+            elif j is not None and n_bound >= n_anchor:
                 st, (start, snap, _) = self._bounds_st, self._bounds[j]
+                if len(st.tokens) - start >= self.KV_DISK_MIN:
+                    self._persist(st)  # a long tail is about to be cut off (a compaction summary request): keep it
                 self._restore(st, snap, start)
                 reused = start
             else:
+                self._persist()  # another conversation replaces the live one
                 st, start, reused = self._from_anchor(prompt)
         b = max(start, len(prompt) - self.BOUND_TAIL)
         self._feed(st, prompt[start:b])
@@ -373,6 +401,65 @@ class LLM:
         and the forward pass rebinds their arrays (Ring.kv, Ring.pos): copies keep the snapshot restorable."""
         st.restore({**snap, "rings": [r.copy() for r in snap["rings"]], "mtp_rings": [r.copy() for r in snap["mtp_rings"]]})
         self._rewound(st, n)
+
+    # -- session states on SSD (kvstore.py)
+
+    def _kv_fingerprint(self) -> str:
+        """Saved states are only reused under the same model files and the settings that change the KV values (lossy
+        decode routing, fused kernels, bounded replay)."""
+        import hashlib
+
+        from . import kvstore
+        from .model.model import MoE, Transformer
+
+        if not hasattr(self, "_kv_files_hash"):
+            h = hashlib.sha1()
+            for name in ("inference_config.json", "layout.json"):
+                f = self.root / name
+                h.update(f.read_bytes() if f.exists() else b"-")
+            self._kv_files_hash = h.hexdigest()
+        knobs = {"format": kvstore.FORMAT, "files": self._kv_files_hash, "sub_rank": MoE.SUB_RANK, "sub_gap": MoE.SUB_GAP,
+                 "sub_rank_mild": MoE.SUB_RANK_MILD, "sub_target_ms": MoE.SUB_TARGET_MS, "skip_miss": getattr(MoE, "SKIP_MISS_BELOW", 0),
+                 "prefill_topk": MoE.PREFILL_TOPK, "topk": self.args.n_activated_experts, "mk": Transformer.MK,
+                 "bounded": self.bounded_replay, "keep": self.keep_tokens}
+        return hashlib.sha1(json.dumps(knobs, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+    def _kv_match(self, prompt: list[int]):
+        if self.kv_store is None or self.args.image_token_id in prompt:
+            return None, 0
+        self.kv_store.open(self._kv_fingerprint())
+        return self.kv_store.match(prompt)
+
+    def _kv_load(self, e, n: int) -> SeqState:
+        """The saved state `e` becomes the live one (with its boundary snapshots), cut back to n tokens if n is one of
+        its snapshots rather than its full length."""
+        t = time.perf_counter()
+        st, bounds = self.kv_store.load(e, self.model)
+        self._state, self._bounds_st, self._bounds = st, st, bounds
+        self._kv_saved = (st, len(st.tokens))
+        if n < len(st.tokens):
+            snap = next(s for b, s, _ in bounds if b == n)
+            self._restore(st, snap, n)
+        self._kv_event = {**(self._kv_event or {}), "loaded_tokens": n, "load_s": round(time.perf_counter() - t, 2)}
+        return st
+
+    def _persist(self, st: SeqState | None = None) -> None:
+        """Write `st` (default: the live state) and its boundary snapshots to the SSD store, if it is long enough and
+        not saved at this length yet."""
+        st = self._state if st is None else st
+        if self.kv_store is None or st is None or len(st.tokens) < self.KV_DISK_MIN or st.tokens[-1] < 0:
+            return  # images mark their tokens -1: such a state never matches a text prompt
+        if self._kv_saved is not None and self._kv_saved[0] is st and self._kv_saved[1] == len(st.tokens):
+            return
+        t = time.perf_counter()
+        self.kv_store.open(self._kv_fingerprint())
+        self.kv_store.save(st, self._bounds if st is self._bounds_st else [])
+        self._kv_saved = (st, len(st.tokens))
+        self._kv_event = {**(self._kv_event or {}), "saved_tokens": len(st.tokens), "save_s": round(time.perf_counter() - t, 2)}
+
+    def persist_live(self) -> None:
+        """Save the live conversation to the SSD store now (the server calls this at shutdown)."""
+        self._persist()
 
     def _rewound(self, st: SeqState, n: int):
         """`st` was cut back to n tokens: what follows will be overwritten, so its snapshots and anchors past n go."""
@@ -462,6 +549,7 @@ class LLM:
         shared-prefix anchor (text only, before the first <｜User｜>) is reused or made."""
         from .model.vision import expand_images
 
+        self._persist()  # the live text conversation is about to be replaced: keep it
         st, start, reused = self._from_anchor(prompt)
         if st is self._bounds_st:  # its tokens become -1 below: no text prompt matches its snapshots again
             self._bounds, self._bounds_st = [], None
@@ -488,6 +576,7 @@ class LLM:
         stops = set(sp.stop_token_ids) | (set() if sp.ignore_eos else {EOS_ID})
         t0 = time.perf_counter()
         io0 = dict(self.weights.experts.stats)
+        self._kv_event = None
         if images:
             st, logits, hidden, reused = self._prefill_vl(list(prompt_token_ids), images, want_hidden=self.dspark is not None)
         else:
@@ -516,6 +605,7 @@ class LLM:
                 "output_tokens": produced, "decode_s": round(dt, 2), "decode_tok_s": round(produced / max(dt, 1e-9), 2),
                 "expert_hit_rate": round(self.weights.experts.hit_rate(), 3),
                 "expert_GB_read": round((io["bytes"] - io0["bytes"]) / 1e9, 2),
+                **({"kv_disk": self._kv_event} if self._kv_event else {}),
             }
 
     def _plain_decode(self, st, logits, sp, rng, grammar, stops, n_prompt):

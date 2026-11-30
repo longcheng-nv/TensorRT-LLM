@@ -18,7 +18,8 @@
 # (fast|lossless), DSV41_EFFORT (= --effort of the agent and web UI), DSV41_CONTEXT (context window
 # the agent plans for, 131072), DSV41_MAX_TOKENS (output cap of one model step, 16384),
 # DSV41_COMPACT_HEADROOM (compaction summary budget, default DSV41_CONTEXT/8), DSV41_PORT (8000),
-# DSH_PERMISSION_MODE (workspace-write).
+# DSH_PERMISSION_MODE (workspace-write), DSV41_KV_CACHE (1: the server keeps conversation states on SSD in
+# DSV41_KV_DIR, default ~/Models/dsh/kvcache, up to DSV41_KV_GB, default 20; 0 = off).
 set -euo pipefail
 
 self="${BASH_SOURCE[0]}"
@@ -32,6 +33,7 @@ MODELS="$(cd "$ENGINE/.." && pwd)"                        # ~/Models
 MODEL_DIR="${DSV41_MODEL:-$MODELS/dsv41-mac}"
 DSH_ROOT="${DSV41_DSH_ROOT:-$MODELS/dsh}"                 # venv/ (official SDK + runtime), home/ (DSH_HOME), run/
 RUN="$DSH_ROOT/run"
+KV_DIR="${DSV41_KV_DIR:-$DSH_ROOT/kvcache}"                 # conversation states on SSD (DSV41_KV_CACHE=0: off)
 PORT="${DSV41_PORT:-8000}"
 BASE="http://127.0.0.1:$PORT"
 PY_ENGINE="$ENGINE/.venv/bin/python"
@@ -100,7 +102,8 @@ start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
     if pmset -g batt 2>/dev/null | grep -q "Battery Power"; then
       say "  提示：当前用电池。合盖会让 Mac 睡眠、服务中断；长时间使用请接电源并保持开盖。"
     fi
-    ( cd "$ENGINE" && exec nohup env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy \
+    local kv=(); [ "${DSV41_KV_CACHE:-1}" != 0 ] && kv=(DEEPINFER_KV_DIR="$KV_DIR" DEEPINFER_KV_DISK_GB="${DSV41_KV_GB:-20}")
+    ( cd "$ENGINE" && exec nohup env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy ${kv[@]+"${kv[@]}"} \
         "$PY_ENGINE" -m deepinfer_mac serve --model "$MODEL_DIR" --cache-gb "$cache" --port "$PORT" ${flag[@]+"${flag[@]}"} \
         >"$RUN/server.log" 2>&1 ) &
     local pid=$!
@@ -142,6 +145,7 @@ status() {
     local started; started="$(cat "$RUN/server.started" 2>/dev/null || date +%s)"
     say "模型服务：运行中 ${BASE}，pid ${pid:-?}，$(mode_label "$(cat "$RUN/server.mode" 2>/dev/null)")，专家缓存 $(cat "$RUN/server.cache_gb" 2>/dev/null || echo ?) GB，已运行 $(( ($(date +%s) - started) / 60 )) 分钟"
     [ -s "$RUN/server.effort" ] && say "  API 请求默认推理强度：$(cat "$RUN/server.effort")"
+    [ -d "$KV_DIR" ] && say "  会话状态（SSD）：${KV_DIR}，$(du -sh "$KV_DIR" 2>/dev/null | cut -f1)，$(find "$KV_DIR" -name meta.json 2>/dev/null | wc -l | tr -d ' ') 个"
     [ -n "$pid" ] && pid_alive "$pid" && say "  内存（RSS）：$(ps -o rss= -p "$pid" | awk '{printf "%.1f GB", $1/1048576}')"
     say "  上一次请求：$(curl -s --noproxy '*' --max-time 3 "$BASE/stats")"
   elif pid_alive "$pid"; then
@@ -189,7 +193,7 @@ case "$cmd" in
     # that holds the terminal agent's plain .jsonl sessions
     export DSH_HOME="${DSV41_WEB_HOME:-$DSH_ROOT/home-web}"
     export DSV41_EFFORT="${DSV41_EFFORT:-low}"
-    say "DeepSeek Harness Web UI（默认 Minimal agent，推理强度默认 $DSV41_EFFORT）：工作目录 $(pwd)，打开下面带 token 的地址；Ctrl+C 退出"
+    say "DeepSeek Harness Web UI（默认 Minimal agent，推理强度默认 ${DSV41_EFFORT}）：工作目录 $(pwd)，打开下面带 token 的地址；Ctrl+C 退出"
     exec "$DSH_ROOT/venv/bin/dsh" web --patch "$HARNESS/patches/web.local.yml" "$@"
     ;;
   serve)   [ $# -gt 0 ] && export DSV41_MODE_EXPLICIT=1; start_server "$@" ;;

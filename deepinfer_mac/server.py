@@ -44,7 +44,7 @@ PROTOCOLS = {
     "responses": (ResponsesRequest, ResponsesResponse),
     "messages": (MessagesRequest, MessagesResponse),
 }
-CONTEXT_LIMIT = 262144
+CONTEXT_LIMIT = 1048576  # the model's window (YaRN 64K x 16); the harness plans a smaller one (DSV41_CONTEXT)
 THINK_END_ID = 128822  # </think>
 # Where each protocol names the reasoning effort (deepseek-recipe); the value "none" turns thinking off.
 _EFFORT_FIELD = {"chat_completions": ("reasoning_effort",), "messages": ("output_config", "effort"), "responses": ("reasoning", "effort")}
@@ -120,7 +120,18 @@ def sampling_from(conv, n_prompt: int) -> SamplingParams:
 
 
 def create_app(llm: LLM, default_effort: str | None = None) -> FastAPI:
-    app = FastAPI(title="DeepInfer-Mac", version="0.1.0")
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        if llm.kv_store is not None:  # save the live conversation, on the engine thread (MLX streams are per thread)
+            try:
+                await asyncio.get_running_loop().run_in_executor(engine_worker, llm.persist_live)
+            except Exception as e:  # noqa: BLE001 - shutting down anyway
+                print(f"KV store: the live conversation was not saved: {e}", flush=True)
+
+    app = FastAPI(title="DeepInfer-Mac", version="0.1.0", lifespan=lifespan)
     tok = Tokenizer.from_file(str(llm.root / "tokenizer.json"))
     gate = threading.Lock()
     # Local fix (2026-10-28): MLX streams are bound to the thread that created them, so a decode
@@ -130,6 +141,8 @@ def create_app(llm: LLM, default_effort: str | None = None) -> FastAPI:
     from concurrent.futures import ThreadPoolExecutor
 
     engine_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deepinfer-engine")
+    if llm.kv_store is not None:
+        print(f"KV store: {llm.kv_store.base} (up to {llm.KV_DISK_GB:g} GB; states of {llm.KV_DISK_MIN:,}+ tokens)", flush=True)
     # The request on the engine right now, for terminal clients whose agent protocol only delivers
     # whole model steps (DeepSeek Harness SDK): GET /live shows prefill/decode progress and the text
     # generated so far. Replaced (never mutated across requests) when the engine picks up a request.
