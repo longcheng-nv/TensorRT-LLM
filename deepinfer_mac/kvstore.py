@@ -103,12 +103,13 @@ class KVStore:
         extends -- the same conversation, saved earlier -- is replaced."""
         assert self.root is not None, "open() first"
         toks = np.asarray(st.tokens, dtype=np.int32)
+        superseded = []  # removed only once the new state is on disk: a crash mid-write keeps the older save
         for e in list(self.entries):
             if len(e.tokens) <= len(toks) and np.array_equal(e.tokens, toks[: len(e.tokens)]):
                 if len(e.tokens) == len(toks):
                     self._touch(e)
                     return e
-                self._delete(e)
+                superseded.append(e)
         arrays: dict[str, mx.array] = {}
 
         def put_rings(prefix: str, rings: list) -> None:
@@ -153,6 +154,8 @@ class KVStore:
             raise
         e = Entry(final, toks, [(b["n"], b["kind"]) for b in bmeta], nbytes, meta["used"])
         self.entries.append(e)
+        for old in superseded:  # the write above read any lazily loaded arrays of these, so nothing points at them now
+            self._delete(old)
         self._evict(keep=e)
         return e
 

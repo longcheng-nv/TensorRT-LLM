@@ -123,3 +123,28 @@ def test_budget_and_fingerprint(root, tmp_path):
         assert llm._kv_match(pb2) == (None, 0)
     finally:
         MoE.SUB_RANK = saved
+
+
+def test_checkpoint_saves_a_growing_conversation(root, tmp_path):
+    """checkpoint() saves the live conversation once it grew KV_CHECKPOINT tokens past its last save (the server calls
+    it after every request); a process that dies afterwards, never reaching persist_live, is continued from disk."""
+    llm = make(root, tmp_path)
+    llm.KV_CHECKPOINT = 40
+    rng = np.random.default_rng(66)
+    pa = rng.integers(100, 120000, size=30).tolist()
+    out_a = [o.token_id for o in llm.stream(pa, SP)]
+    assert not llm.checkpoint()  # 34 tokens: not 40 yet
+    pb = pa + out_a + rng.integers(100, 120000, size=12).tolist()
+    out_b = [o.token_id for o in llm.stream(pb, SP)]
+    n1 = len(pb) + len(out_b) - 1
+    assert llm.checkpoint() and llm.last_stats["kv_disk"]["saved_tokens"] == n1
+    assert not llm.checkpoint()  # saved at this length
+    pc = pb + out_b + rng.integers(100, 120000, size=40).tolist()
+    out_c = [o.token_id for o in llm.stream(pc, SP)]
+    n2 = len(pc) + len(out_c) - 1
+    assert llm.checkpoint()
+    assert [len(e.tokens) for e in llm.kv_store.entries] == [n2]  # the earlier save of this conversation was replaced
+    fresh = make(root, tmp_path)  # the old process is gone without a shutdown save
+    pd = pc + out_c + [901, 902]
+    st, logits, _, reused = fresh._prefill(pd, want_hidden=False)
+    assert reused == n2 and fresh._kv_event["loaded_tokens"] == n2

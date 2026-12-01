@@ -182,6 +182,10 @@ def create_app(llm: LLM, default_effort: str | None = None) -> FastAPI:
                 cur["t_end"], cur["phase"] = time(), "done"
                 reason = InferenceFinishReason.Stop if last == EOS_ID or n < sp.max_tokens else InferenceFinishReason.Length
                 loop.call_soon_threadsafe(q.put_nowait, ("end", reason))
+                try:  # the client has its answer; a long conversation is saved every KV_CHECKPOINT new tokens
+                    llm.checkpoint()
+                except Exception as e:  # noqa: BLE001 - a failed save must not fail the request
+                    print(f"KV store: checkpoint failed: {e}", flush=True)
 
         engine_worker.submit(run)
         try:

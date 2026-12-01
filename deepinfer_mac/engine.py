@@ -259,6 +259,9 @@ class LLM:
     KV_DISK_GB = float(os.environ.get("DEEPINFER_KV_DISK_GB", "20"))
     KV_DISK_MIN = int(os.environ.get("DEEPINFER_KV_DISK_MIN", "4096"))  # a shorter state is cheap to prefill again
     KV_DISK_GAIN = 1024  # load from disk only when it covers this many more tokens than memory does
+    # checkpoint(): save the live conversation again once it grew this much past its last save (0: only when replaced,
+    # rewound or at shutdown). At 1M context 64K tokens are ~12 min of prefill; a save there writes ~3.3 GB
+    KV_CHECKPOINT = int(os.environ.get("DEEPINFER_KV_CHECKPOINT", "65536"))
 
     def __init__(
         self,
@@ -463,6 +466,21 @@ class LLM:
     def persist_live(self) -> None:
         """Save the live conversation to the SSD store now (the server calls this at shutdown)."""
         self._persist()
+
+    def checkpoint(self) -> bool:
+        """Save the live conversation if it grew KV_CHECKPOINT tokens past its last save, so a crash or power loss costs
+        at most that much prefill again rather than the whole conversation (hours at 1M). The server calls this after
+        each request, once the client has the answer; True if it saved."""
+        st = self._state
+        if self.kv_store is None or st is None or self.KV_CHECKPOINT <= 0:
+            return False
+        saved = self._kv_saved[1] if self._kv_saved is not None and self._kv_saved[0] is st else 0
+        if len(st.tokens) - saved < self.KV_CHECKPOINT:
+            return False
+        self._persist()
+        if self._kv_event and "saved_tokens" in self._kv_event:
+            self.last_stats["kv_disk"] = self._kv_event
+        return self._kv_saved is not None and self._kv_saved[0] is st and self._kv_saved[1] == len(st.tokens)
 
     def _rewound(self, st: SeqState, n: int):
         """`st` was cut back to n tokens: what follows will be overwritten, so its snapshots and anchors past n go."""
