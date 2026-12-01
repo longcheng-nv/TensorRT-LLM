@@ -159,6 +159,13 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
   header.top nav.toc{display:none}
 }
 @media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
+
+.hb.pair .hb-row{flex-direction:column;align-items:stretch;justify-content:center;gap:3px}
+.hb.pair .hb-sub{position:relative;height:13px;display:flex;align-items:center}
+.hb.pair .hb-bar{height:11px}
+.legend{display:flex;gap:16px;font-size:12.5px;color:var(--fg-2)}
+.legend .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px;background:var(--accent)}
+.legend .sw.mute{background:var(--mute-mark)}
 </style>
 </head>
 <body>
@@ -171,7 +178,7 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
 
 <header class="top">
   <div class="wrap">
-    <span class="eyebrow">DeepInfer-Mac · DSV4.1-Flash · 2026-12-01</span>
+    <span class="eyebrow">DeepInfer-Mac · DSV4.1-Flash · 2026-12-01 下午更新</span>
     <nav class="toc" aria-label="目录">
       <a href="#summary">结论</a><a href="#setup">部署现状</a><a href="#use">怎么用</a><a href="#speed">速度</a>
       <a href="#long">长任务与窗口</a><a href="#quality">质量与测试</a><a href="#resources">资源占用</a>
@@ -184,7 +191,7 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
 
 <section id="summary" aria-labelledby="h-summary">
   <h1 id="h-summary">DeepSeek-V4.1-Flash 本地部署使用报告</h1>
-  <p class="lede">这台 M4 Pro 48 GB MacBook 上的 DeepSeek-V4.1-Flash 已经可以日常使用：<code>dsv41</code> 一条命令打开终端 agent，<code>dsv41 web</code> 打开浏览器界面。它能读写本地文件、跑命令、看图、搜索、读网页，也能在专用浏览器里处理需要登录的网站；模型推理全部在本机完成。这份报告汇总截至 2026-12-01 的配置、用法、实测速度与质量、资源占用和限制。</p>
+  <p class="lede">这台 M4 Pro 48 GB MacBook 上的 DeepSeek-V4.1-Flash 已经可以日常使用：<code>dsv41</code> 一条命令打开终端 agent，<code>dsv41 web</code> 打开浏览器界面。它能读写本地文件、跑命令、看图、搜索、读网页，也能在专用浏览器里处理需要登录的网站；模型推理全部在本机完成。这份报告汇总截至 2026-12-01 的配置、用法、实测速度与质量、资源占用和限制；下午又把长上下文下的读入提速了 19–44%，并加上了长会话定期存盘。</p>
   <div class="meta">
     <span>分支 deepinfer-mac-dsv41-flash（2026-12-01）</span>
     <span>Apple M4 Pro · 48 GB · macOS 26.7.1</span>
@@ -196,7 +203,7 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
     <div class="tile">
       <div class="k">生成速度 <span class="chip warn"><svg aria-hidden="true"><use href="#i-warn"/></svg>有损</span></div>
       <div class="v">8–10<small>tok/s</small></div>
-      <div class="d">默认 fast 模式，质量代价 ΔNLL +0.05–0.09；今天的验收中位 8.8 tok/s，上下文涨到 1M 时约 7 tok/s。无损模式约 4.5 tok/s</div>
+      <div class="d">默认 fast 模式，质量代价 ΔNLL +0.05–0.09；今天的验收中位 8.8 tok/s，1M 上下文时约 7.4–8.3 tok/s。无损模式约 4.5 tok/s</div>
     </div>
     <div class="tile">
       <div class="k">同一会话下一轮首字</div>
@@ -220,8 +227,8 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
     <ul class="plain">
       <li><strong>日常使用顺手。</strong>同一会话里 4–8 s 出首字，生成 8–10 tok/s，一次带命令执行的问答约半分钟。文件、命令、图片、搜索、登录网站都在本机处理，模型推理不出本机，遥测已关闭。</li>
       <li><strong>长任务撑得住。</strong>默认窗口今天从 128K 改为 256K：每步只比 125K 以下慢约 10%，压缩次数不到原来的一半。多轮会话涨到 99 万 token 时仍然全部答对；会话状态存在 SSD 上，重启后几秒就能接上。</li>
-      <li><strong>瓶颈是读入速度。</strong>读入（prefill）约 50–135 tok/s：agent 读一个 8K token 的文件，在 256K 以内约 1.5 分钟，1M 时约 2.5 分钟；读完 1M token 的内容要 3–4.5 小时。这是这台机器 GPU 算力和 SSD 带宽的上限，软件上估计最多再省 20–30%。</li>
-      <li><strong>使用约束。</strong>一次只处理一个请求；默认 fast 模式输出不可复现（要确定性用 <code>--lossless</code>，约 4.5 tok/s）；服务崩溃或断电会丢掉内存里的会话。</li>
+      <li><strong>瓶颈是读入速度。</strong>agent 读一个 8K token 的文件：短上下文约 51 秒，25 万 token 处约 67 秒，100 万处约 90 秒（下午提速后；之前约 54、82、160 秒）。读完 1M token 的内容估计约 2.5 小时（之前 3–4.5 小时）。剩下的主要是 GPU 算力和 SSD 带宽的上限。</li>
+      <li><strong>使用约束。</strong>一次只处理一个请求；默认 fast 模式输出不可复现（要确定性用 <code>--lossless</code>，约 4.5 tok/s）；服务崩溃或断电时，最近不到 6.5 万 token 的进展要重读（长会话每涨这么多自动存盘一次）。</li>
     </ul>
   </div>
 </section>
@@ -234,12 +241,12 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
       <tbody>
         <tr><td>机器</td><td>MacBook Pro 16″，Apple M4 Pro（14 核），48 GB 统一内存，macOS 26.7.1；SSD 926 GB，剩余 114 GB</td></tr>
         <tr><td>模型</td><td>DeepSeek-V4.1-Flash（固定 revision 1bae0e1）：552B 参数，40 层，每层 384 个路由专家取 6 个，自带视觉编码器。本地格式 338 GB（线性层 mxfp8，路由专家 2–4 位），在 <code>~/Models/dsv41-mac</code></td></tr>
-        <tr><td>引擎</td><td>DeepInfer-Mac（社区 MLX 移植，加本机做的解码和读入优化）。常驻约 11 GB，不在缓存里的路由专家从 SSD 读；专家缓存在启动时按空闲内存取 6–16 GB，当前 16 GB</td></tr>
+        <tr><td>引擎</td><td>DeepInfer-Mac（社区 MLX 移植，加本机做的解码和读入优化）。常驻约 11 GB，不在缓存里的路由专家从 SSD 读；专家缓存在启动时按空闲内存取 6–16 GB，当前 16 GB；窗口超过 256K 时最多 10 GB</td></tr>
         <tr><td>解码模式</td><td>默认 fast（有损，约 10 tok/s，输出不可复现）；<code>--lossless</code> 与参考实现一致、可复现，约 4.5 tok/s</td></tr>
         <tr><td>模型服务</td><td><code>127.0.0.1:8000</code>，兼容 OpenAI Chat Completions / Anthropic Messages / Responses，模型名 <code>deepseek-flash</code>；一次一个请求，复用上一轮的前缀</td></tr>
         <tr><td>Agent</td><td>DeepSeek 官方的 DeepSeek Harness 0.2.2-rc.2（<code>sdk-minimal</code> 配置，即模型卡里的 DSH Minimal）加本地 overlay：终端 <code>dsv41</code>，浏览器界面 <code>dsv41 web</code></td></tr>
         <tr><td>上下文</td><td>agent 默认按 256K 规划（2026-12-01 起，之前是 128K），超过 209,715 token 自动压缩；服务端上限 1M</td></tr>
-        <tr><td>会话存盘</td><td><code>~/Models/dsh/kvcache</code>，最多 20 GB，当前 9.4 GB（8 段会话）</td></tr>
+        <tr><td>会话存盘</td><td><code>~/Models/dsh/kvcache</code>，最多 20 GB；会话被替换、倒回、服务退出时存，长会话每涨 6.5 万 token 也存一次</td></tr>
         <tr><td>隐私</td><td>遥测关闭；模型推理在本机；搜索直连 Bing / DuckDuckGo，不经过 DeepSeek 云端</td></tr>
       </tbody>
     </table>
@@ -257,6 +264,9 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
         <tr><td class="num">11-30</td><td>会话状态存 SSD；服务端上限改为 1M</td><td>被替换或重启后的会话几秒接上，不用重读</td></tr>
         <tr><td class="num">11-30</td><td>长上下文检查 250K / 500K / 1M</td><td>埋入的事实全部找回</td></tr>
         <tr><td class="num">12-01</td><td>多轮增长检查；默认窗口改为 256K</td><td>涨到 993K token，8 次检查全对</td></tr>
+        <tr><td class="num">12-01</td><td>indexer 精确加速：top-k 改成基数选择 kernel，候选块只给要用的行算，第 24–36 层只对候选打分</td><td>1M 时一个 4K 块 79 → 55 s，生成 7.1 → 8.3 tok/s；选出的位置与原实现逐位相同</td></tr>
+        <tr><td class="num">12-01</td><td>8K 读入块、末尾小块并入、窗口超过 256K 时专家缓存 10 GB</td><td>1M 时读入新增 8K 108 → 90 s</td></tr>
+        <tr><td class="num">12-01</td><td>长会话每涨 6.5 万 token 自动存盘；存盘改为先写新的、再删旧的</td><td>崩溃后最多重读这一段（1M 时约 11 分钟）</td></tr>
       </tbody>
     </table>
   </div>
@@ -323,14 +333,14 @@ dsv41 test [--quick]     # 验收测试</pre>
     <table>
       <thead><tr><th>场景</th><th>实测</th></tr></thead>
       <tbody>
-        <tr><td>生成</td><td>8–10 tok/s（今天的验收 7.8–9.7，中位 8.8）；上下文 125K 以下约 8.5，1M 时约 7.1</td></tr>
+        <tr><td>生成</td><td>8–10 tok/s（今天的验收 7.8–9.7，中位 8.8）；上下文 125K 以下约 8.5，1M 时约 8.3（16 GB 缓存），长窗口配置（10 GB）约 7.4</td></tr>
         <tr><td>同一会话下一轮首字</td><td>3.6–7.9 s（今天的验收，12 次）；提示的 98% 以上复用缓存</td></tr>
         <tr><td>新会话第一轮首字</td><td>11–14 s（今天 11.4–13.8 s）；服务刚启动后的前两个新会话 26 s、35 s（第二个会顺带存下共享的 system 前缀）</td></tr>
         <tr><td>一次带命令执行的问答</td><td>约 25–55 s（出命令 → 执行 → 读结果再回答；今天改文件 24 s、读网页 31 s、搜索 41 s）</td></tr>
         <tr><td>带图片的请求</td><td>首字 20–26 s；会话里有图之后，每一步都要从用户消息开始重算</td></tr>
-        <tr><td>agent 读入新内容</td><td>每 8K token 约 81 s（上下文 125K 以下）到 154 s（1M）</td></tr>
-        <tr><td>从零读入一段长提示</td><td>107K 13 分钟，250K 35 分钟，500K 79 分钟，1M 3 小时 15 分钟</td></tr>
-        <tr><td>会话从 SSD 载入</td><td>2 万 token 载入 0.04 s；18.5 万 token 3.8 s 出首字；1M 这一步 26 s</td></tr>
+        <tr><td>agent 读入新内容</td><td>每 8K token：短上下文约 51 s，25 万处约 67 s，50 万处约 75 s，100 万处约 90 s（改动前约 54、82、111、160 s）</td></tr>
+        <tr><td>从零读入一段长提示</td><td>改动前实测 107K 13 分钟、250K 35 分钟、500K 79 分钟、1M 3 小时 15 分钟；现在估计 1M 约 2.5 小时</td></tr>
+        <tr><td>会话从 SSD 载入</td><td>2 万 token 载入 0.04 s；18.5 万 token 3.8 s 出首字；1M 载入 0.2 s、这一步 4.6 s 出首字。1M 会话存盘一次约 5 s</td></tr>
         <tr><td>一次上下文压缩</td><td>256K 窗口约 7–10 分钟（估算）；128K 窗口实测 5–8 分钟</td></tr>
         <tr><td>无损模式生成</td><td>约 4.5 tok/s</td></tr>
       </tbody>
@@ -340,53 +350,54 @@ dsv41 test [--quick]     # 验收测试</pre>
   <figure class="fig">
     <div class="fig-head">
       <div>
-        <p class="fig-title">新增约 8K token 的一步要多久（秒），按当时的上下文</p>
-        <p class="fig-sub">多轮增长检查，fast，专家缓存 15 GB；一步 = 读入新的一批 + 写一句概括 + 调用下一次工具</p>
+        <p class="fig-title">读入新增 8K token 要多久（秒）：改动前与现在</p>
+        <p class="fig-sub">真实会话状态，fast；25 万以内 16 GB 专家缓存，50 万及以上为长窗口配置（10 GB）</p>
       </div>
       <button class="fig-btn" id="btn-step" type="button" aria-expanded="false" aria-controls="tbl-step">显示数据表</button>
     </div>
-    <div class="hb" role="group" aria-label="新增约 8K token 的一步要多久，按上下文">
+    <div class="legend" aria-hidden="true"><span><i class="sw mute"></i>改动前</span><span><i class="sw"></i>现在</span></div>
+    <div class="hb pair" role="group" aria-label="读入新增 8K token 的时间，改动前与现在">
       <div class="hb-labels" aria-hidden="true">
-        <div>0–125K <span class="chip">默认窗口内</span></div>
-        <div>125K–250K <span class="chip">默认窗口内</span></div>
-        <div>250K–375K</div>
-        <div>375K–500K</div>
-        <div>500K–625K</div>
-        <div>625K–750K</div>
-        <div>750K–875K</div>
-        <div>875K–1M</div>
+        <div>1.6 万上下文</div>
+        <div>25 万</div>
+        <div>50 万</div>
+        <div>100 万</div>
         <div class="axis-gap"></div>
       </div>
       <div class="hb-plot">
         <div class="hb-base"></div>
         <div class="hb-grid" style="left:25%"></div><div class="hb-grid" style="left:50%"></div><div class="hb-grid" style="left:75%"></div><div class="hb-grid" style="left:100%"></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="0–125K：一步 96 秒" data-tv="96 s" data-tt="上下文 0–125K（14 步）" data-tn="读入 8K 81 s · 生成 8.5 tok/s"><div class="hb-bar" style="--w:53.3%"></div><span class="hb-v" style="--w:53.3%">96</span></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="125K–250K：一步 105 秒" data-tv="105 s" data-tt="上下文 125K–250K（15 步）" data-tn="读入 8K 93 s · 生成 8.0 tok/s"><div class="hb-bar" style="--w:58.1%"></div><span class="hb-v" style="--w:58.1%">105</span></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="250K–375K：一步 121 秒" data-tv="121 s" data-tt="上下文 250K–375K（15 步）" data-tn="读入 8K 103 s · 生成 8.1 tok/s"><div class="hb-bar mute" style="--w:67.2%"></div><span class="hb-v" style="--w:67.2%">121</span></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="375K–500K：一步 128 秒" data-tv="128 s" data-tt="上下文 375K–500K（15 步）" data-tn="读入 8K 112 s · 生成 7.8 tok/s"><div class="hb-bar mute" style="--w:70.9%"></div><span class="hb-v" style="--w:70.9%">128</span></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="500K–625K：一步 139 秒" data-tv="139 s" data-tt="上下文 500K–625K（15 步）" data-tn="读入 8K 121 s · 生成 7.7 tok/s"><div class="hb-bar mute" style="--w:77.2%"></div><span class="hb-v" style="--w:77.2%">139</span></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="625K–750K：一步 151 秒" data-tv="151 s" data-tt="上下文 625K–750K（15 步）" data-tn="读入 8K 134 s · 生成 7.4 tok/s"><div class="hb-bar mute" style="--w:83.6%"></div><span class="hb-v" style="--w:83.6%">151</span></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="750K–875K：一步 158 秒" data-tv="158 s" data-tt="上下文 750K–875K（15 步）" data-tn="读入 8K 139 s · 生成 7.5 tok/s"><div class="hb-bar mute" style="--w:87.9%"></div><span class="hb-v" style="--w:87.9%">158</span></div>
-        <div class="hb-row" tabindex="0" role="img" aria-label="875K–1M：一步 167 秒" data-tv="167 s" data-tt="上下文 875K–1M（15 步）" data-tn="读入 8K 154 s · 生成 7.1 tok/s"><div class="hb-bar mute" style="--w:92.7%"></div><span class="hb-v" style="--w:92.7%">167</span></div>
+        <div class="hb-row" tabindex="0" role="img" aria-label="1.6 万上下文：改动前 54 秒，现在 51 秒" data-tv="54 → 51 s（−7%）" data-tt="1.6 万上下文（16K 提示冷读入）" data-tn="8K 读入块：151 → 162 tok/s">
+          <div class="hb-sub"><div class="hb-bar mute" style="--w:30.0%"></div><span class="hb-v" style="--w:30.0%">54</span></div>
+          <div class="hb-sub"><div class="hb-bar" style="--w:28.3%"></div><span class="hb-v" style="--w:28.3%">51</span></div>
+        </div>
+        <div class="hb-row" tabindex="0" role="img" aria-label="25 万：改动前 82.5 秒，现在 67.1 秒" data-tv="82.5 → 67.1 s（−19%）" data-tt="25 万（真实会话状态，16 GB）" data-tn="indexer 20.4 → 9.7 s，MoE 32.5 → 28.3 s">
+          <div class="hb-sub"><div class="hb-bar mute" style="--w:45.8%"></div><span class="hb-v" style="--w:45.8%">82.5</span></div>
+          <div class="hb-sub"><div class="hb-bar" style="--w:37.3%"></div><span class="hb-v" style="--w:37.3%">67.1</span></div>
+        </div>
+        <div class="hb-row" tabindex="0" role="img" aria-label="50 万：改动前 110.8 秒，现在 75 秒" data-tv="110.8 → 75 s（−32%）" data-tt="50 万（真实会话状态）" data-tn="indexer 40.4 → 18.3 s；现在为长窗口配置 10 GB">
+          <div class="hb-sub"><div class="hb-bar mute" style="--w:61.6%"></div><span class="hb-v" style="--w:61.6%">110.8</span></div>
+          <div class="hb-sub"><div class="hb-bar" style="--w:41.7%"></div><span class="hb-v" style="--w:41.7%">75</span></div>
+        </div>
+        <div class="hb-row" tabindex="0" role="img" aria-label="100 万：改动前 160 秒，现在 90 秒" data-tv="160 → 90 s（约 −44%）" data-tt="100 万（真实会话状态）" data-tn="改动前取多轮实测 154–165 s；经服务端这一步现在 95.5 s">
+          <div class="hb-sub"><div class="hb-bar mute" style="--w:88.9%"></div><span class="hb-v" style="--w:88.9%">160</span></div>
+          <div class="hb-sub"><div class="hb-bar" style="--w:50.0%"></div><span class="hb-v" style="--w:50.0%">90</span></div>
+        </div>
         <div class="hb-axis" aria-hidden="true"><span style="left:0">0</span><span style="left:25%">45</span><span style="left:50%">90</span><span style="left:75%">135</span><span style="left:100%">180</span></div>
       </div>
     </div>
     <div class="tbl" id="tbl-step" hidden>
       <table style="min-width:640px">
-        <thead><tr><th>上下文</th><th>步数</th><th>一步（s）</th><th>其中读入 8K（s）</th><th>生成（tok/s）</th><th>服务端内存（GB）</th></tr></thead>
+        <thead><tr><th>上下文</th><th>改动前（s）</th><th>现在（s）</th><th>变化</th><th>indexer（s，前 → 后）</th><th>说明</th></tr></thead>
         <tbody>
-          <tr class="em"><td>0–125K</td><td class="num">14</td><td class="num">96.0</td><td class="num">81.3</td><td class="num">8.5</td><td class="num">26.7–27.7</td></tr>
-          <tr class="em"><td>125K–250K</td><td class="num">15</td><td class="num">104.5</td><td class="num">93.2</td><td class="num">8.0</td><td class="num">24.9–28.1</td></tr>
-          <tr><td>250K–375K</td><td class="num">15</td><td class="num">120.9</td><td class="num">103.2</td><td class="num">8.1</td><td class="num">26.9–27.8</td></tr>
-          <tr><td>375K–500K</td><td class="num">15</td><td class="num">127.7</td><td class="num">111.9</td><td class="num">7.8</td><td class="num">27.7–28.7</td></tr>
-          <tr><td>500K–625K</td><td class="num">15</td><td class="num">138.9</td><td class="num">121.1</td><td class="num">7.7</td><td class="num">28.7–29.5</td></tr>
-          <tr><td>625K–750K</td><td class="num">15</td><td class="num">150.5</td><td class="num">133.6</td><td class="num">7.4</td><td class="num">29.5–30.6</td></tr>
-          <tr><td>750K–875K</td><td class="num">15</td><td class="num">158.2</td><td class="num">139.3</td><td class="num">7.5</td><td class="num">30.3–31.3</td></tr>
-          <tr><td>875K–1M</td><td class="num">15</td><td class="num">166.8</td><td class="num">154.3</td><td class="num">7.1</td><td class="num">31.1–32.1</td></tr>
+          <tr><td>1.6 万</td><td class="num">54</td><td class="num">51</td><td class="num">−7%</td><td class="num">—</td><td>16K 提示冷读入，151 → 162 tok/s（16 GB）</td></tr>
+          <tr><td>25 万</td><td class="num">82.5</td><td class="num">67.1</td><td class="num">−19%</td><td class="num">20.4 → 9.7</td><td>16 GB 专家缓存</td></tr>
+          <tr><td>50 万</td><td class="num">110.8</td><td class="num">75.0</td><td class="num">−32%</td><td class="num">40.4 → 18.3</td><td>现在为长窗口配置（10 GB）</td></tr>
+          <tr class="em"><td>100 万</td><td class="num">约 160</td><td class="num">90.0</td><td class="num">约 −44%</td><td class="num">约 86 → 35</td><td>改动前取多轮实测（154–165 s）；同一脚本单独测得 240 s</td></tr>
         </tbody>
       </table>
     </div>
-    <figcaption>蓝色是默认 256K 窗口会用到的范围：超过约 210K 就压缩，所以日常会话的每一步落在 96–105 s。读入占了一步的大部分，上下文越长，注意力计算越多，每步越慢。agent 一步新增的内容通常少于 8K（比如一条命令的输出），实际会更快。</figcaption>
+    <figcaption>读入占 agent 一步的大部分（一步 = 读入 + 生成约 120 token，后者约 15 秒）。改动：indexer 精确加速、8K 读入块、窗口超过 256K 时专家缓存 10 GB；上下文越长，省得越多。50 万的两组和 100 万的单独测量是在电池供电下跑的，接电源时可能再快 5–10%。</figcaption>
   </figure>
 </section>
 
@@ -395,20 +406,20 @@ dsv41 test [--quick]     # 验收测试</pre>
   <p>agent 会话里，每一步只读入新增的内容：上一轮算好的状态留在内存里，被别的对话挤掉时存到 SSD。上下文越长，每步越慢；超过压缩阈值时，harness 先裁掉旧的大段工具输出，还不够就让模型把较早的对话写成摘要（保留最近 32K 原文），然后接着做。</p>
   <div class="tbl">
     <table style="min-width:640px">
-      <thead><tr><th>窗口</th><th>压缩阈值</th><th>保留原文</th><th>阈值附近一步</th><th>丢状态后重读</th><th>适合</th></tr></thead>
+      <thead><tr><th>窗口</th><th>压缩阈值</th><th>保留原文</th><th>阈值附近读入 8K</th><th>崩溃后最多重读</th><th>适合</th></tr></thead>
       <tbody>
-        <tr><td>128K</td><td class="num">98,304</td><td class="num">约 18K</td><td class="num">约 96 s</td><td class="num">约 13 分钟</td><td>想要每步最快、内存紧张</td></tr>
-        <tr class="em"><td>256K（默认）</td><td class="num">209,715</td><td class="num">32K</td><td class="num">约 105 s</td><td class="num">约 30 分钟</td><td>日常，包括较长的任务</td></tr>
-        <tr><td>512K</td><td class="num">419,430</td><td class="num">32K</td><td class="num">约 128 s</td><td class="num">约 1 小时</td><td>长任务，想少压缩几次</td></tr>
-        <tr><td>1M</td><td class="num">838,860</td><td class="num">32K</td><td class="num">约 158 s</td><td class="num">约 2.5 小时</td><td>过夜任务；读一次、问多次</td></tr>
+        <tr><td>128K</td><td class="num">98,304</td><td class="num">约 18K</td><td class="num">约 57 s</td><td class="num">约 8 分钟</td><td>想要每步最快、内存紧张</td></tr>
+        <tr class="em"><td>256K（默认）</td><td class="num">209,715</td><td class="num">32K</td><td class="num">约 64 s</td><td class="num">约 9 分钟</td><td>日常，包括较长的任务</td></tr>
+        <tr><td>512K</td><td class="num">419,430</td><td class="num">32K</td><td class="num">约 72 s</td><td class="num">约 10 分钟</td><td>长任务，想少压缩几次</td></tr>
+        <tr><td>1M</td><td class="num">838,860</td><td class="num">32K</td><td class="num">约 85 s</td><td class="num">约 11 分钟</td><td>过夜任务；读一次、问多次</td></tr>
       </tbody>
     </table>
   </div>
-  <p>“阈值附近一步”是上下文接近压缩阈值时新增 8K token 的一步（多轮检查实测）。“丢状态后重读”按冷读入公式估算：每 4K token 约 30 s，上下文每多 10 万 token 每块再多约 3.6 s（250K、500K、1M 实测都与它相差不到 1%）。换窗口：<code>dsv41 --context 524288</code> 或 <code>DSV41_CONTEXT=1048576 dsv41 web</code>。</p>
+  <p>“阈值附近读入 8K”由上面的实测插值估算，不含生成（一步再加约 15 秒）。“崩溃后最多重读”：长会话每涨 6.5 万 token 自动存盘一次（1M 时一次约 5 秒），崩溃或断电最多重读这一段；切换 fast / lossless 后仍要从头读。换窗口：<code>dsv41 --context 524288</code> 或 <code>DSV41_CONTEXT=1048576 dsv41 web</code>。</p>
 
   <div class="two">
     <div class="card">
-      <h3>多轮增长检查（11-30 至 12-01）</h3>
+      <h3>多轮增长检查（11-30 至 12-01，提速之前）</h3>
       <p>模拟 agent 会话：声明工具、打开思考，每步调用工具读约 8K token 源码并写一句概括，上下文每涨 12.5 万 token 提问一次。</p>
       <ul>
         <li>涨到 993,462 token，共 135 个请求；</li>
@@ -432,7 +443,7 @@ dsv41 test [--quick]     # 验收测试</pre>
 
   <div class="note">
     <svg aria-hidden="true"><use href="#i-warn"/></svg>
-    <p><strong>1M 什么时候实用：</strong>攒到 1M 就要读 1M token 的内容，在这台机器上总要 3–4.5 小时；同样多的工作用 256K 加压缩，总时间也差不多，只是早期细节会被写成摘要。所以 1M 适合过夜的大任务，或者“花几个小时读进一大批材料，之后反复提问”（每问 15–19 s 出首字，重启后也能接着问）。需要很快拿到结果、或者读入期间还要用这台机器时，它不实用。</p>
+    <p><strong>1M 什么时候实用：</strong>攒到 1M 就要读 1M token 的内容：提速后估计约 2.5 小时（之前 3–4.5 小时）；同样多的工作用 256K 加压缩，总时间也差不多，只是早期细节会被写成摘要。所以 1M 适合过夜的大任务，或者“花几个小时读进一大批材料，之后反复提问”（之后每问几秒到十几秒出首字，重启后也能接着问）。需要很快拿到结果、或者读入期间还要用这台机器时，它不实用。</p>
   </div>
 </section>
 
@@ -443,7 +454,9 @@ dsv41 test [--quick]     # 验收测试</pre>
       <thead><tr><th>检查</th><th>结果</th><th>时间</th></tr></thead>
       <tbody>
         <tr><td>验收 <code>dsv41 test</code>（整套）</td><td>15/16 通过；没过的是网站登录流程那一项，这一项不稳定，今天共跑 4 次过了 2 次（见下）</td><td class="num">12-01</td></tr>
-        <tr><td>引擎单元测试 <code>pytest tests/</code></td><td>61 项全部通过</td><td class="num">12-01</td></tr>
+        <tr><td>引擎单元测试 <code>pytest tests/</code></td><td>84 项全部通过（含 indexer 快速路径、8K 分块、定期存盘的新测试）</td><td class="num">12-01</td></tr>
+        <tr><td>indexer 快速路径 vs 原实现</td><td>逐位相同：新增测试 21 项；真实 1M 会话状态上 40 次调用，0 差异</td><td class="num">12-01</td></tr>
+        <tr><td>提速之后的验收</td><td><code>--quick</code> 7/7；<code>--only compact</code> 通过，441 s（早上 563 s）</td><td class="num">12-01</td></tr>
         <tr><td>服务端 API 回归</td><td>28 项通过（其中 2 项 6K / 12K 长提示在修好预读上限后通过）</td><td class="num">11-27</td></tr>
         <tr><td>长上下文：一次性长提示</td><td>107K / 250K / 500K / 1M 埋入的事实全部找回，反向查找都对</td><td class="num">11-29、11-30</td></tr>
         <tr><td>长上下文：多轮增长</td><td>涨到 993K，8 次检查全对</td><td class="num">12-01</td></tr>
@@ -462,8 +475,8 @@ dsv41 test [--quick]     # 验收测试</pre>
     <table>
       <thead><tr><th>资源</th><th>占用</th></tr></thead>
       <tbody>
-        <tr><td>内存</td><td>服务端 25–29 GB（上下文 500K 以内），1M 时约 32 GB；其中专家缓存 6–16 GB，启动时按空闲内存自动选。长任务期间 swap 常见 6–15 GB</td></tr>
-        <tr><td>SSD</td><td>模型 338 GB；会话存盘最多 20 GB（当前 9.4 GB）；磁盘剩余 114 GB。读入时 SSD 持续读 5–6 GB/s</td></tr>
+        <tr><td>内存</td><td>服务端 25–29 GB（上下文 500K 以内）；专家缓存 6–16 GB，启动时按空闲内存自动选；窗口超过 256K 时最多 10 GB，1M 时峰值约 32 GB（16 GB 缓存时约 38 GB）。长任务期间 swap 常见 6–15 GB</td></tr>
+        <tr><td>SSD</td><td>模型 338 GB；会话存盘最多 20 GB，长会话每涨 6.5 万 token 存一次（1M 时一次写 3.3 GB）；磁盘剩余 114 GB。读入时 SSD 持续读 5–6 GB/s</td></tr>
         <tr><td>电源</td><td>生成时整机约 64 W：电池满电连续生成约 1.4 小时，正常对话约 3 小时；服务空闲时功耗和不开服务差不多（11-22 实测）</td></tr>
         <tr><td>长时间闲置</td><td>服务闲置一夜会被系统换进 swap（实测 17 GB），再用之前先 <code>dsv41 restart</code>：会话先存盘，6 s 就绪</td></tr>
       </tbody>
@@ -476,9 +489,9 @@ dsv41 test [--quick]     # 验收测试</pre>
   <ul class="plain">
     <li><strong>一次一个请求。</strong>终端和 Web 一起用、或开两个 <code>dsv41</code>，会互相排队。被挤掉的会话存到 SSD，切回来几秒就能载入。</li>
     <li><strong>新会话和带图请求较慢。</strong>新会话第一轮 11–14 s；会话里有图之后每步都要从用户消息开始重算，看完图用 <code>/new</code> 开新会话。</li>
-    <li><strong>读入慢。</strong>每 8K token 约 1.5–2.5 分钟；从零读 1M 要 3 小时以上。</li>
+    <li><strong>读入仍是瓶颈。</strong>每 8K token 约 50–90 秒；从零读 1M 估计约 2.5 小时。</li>
     <li><strong>fast 模式不可复现。</strong>需要确定的输出时用 <code>--lossless</code>（约 4.5 tok/s）。</li>
-    <li><strong>崩溃会丢掉内存里的会话。</strong>会话只在被替换、被倒回和服务正常退出（<code>dsv41 stop|restart</code>）时存盘；崩溃或断电后，长会话要从头重读。fast 和 lossless 的状态分开存，切换模式后也要重读。</li>
+    <li><strong>崩溃会丢掉最近的进展。</strong>会话在被替换、被倒回、服务正常退出（<code>dsv41 stop|restart</code>）时存盘，长会话每涨 6.5 万 token 也存一次；崩溃或断电后最多重读这一段（1M 时约 11 分钟）。fast 和 lossless 的状态分开存，切换模式后要从头读。</li>
     <li><strong>不能取消正在读入的请求。</strong><code>Ctrl+C</code> 只断开 harness，服务端要等这一步算完。</li>
     <li><strong>别让 Mac 睡眠。</strong>合盖或睡眠时生成会停住；长任务接电源并保持开盖。</li>
     <li><strong>单步输出上限 16K token。</strong>大文件要分段写；被截断的工具调用不会执行，终端会提示。</li>
@@ -504,7 +517,7 @@ dsv41 test [--quick]     # 验收测试</pre>
       <h3>长任务</h3>
       <ul>
         <li>接电源、保持开盖，最好放在晚上跑；</li>
-        <li>只有需要记住全部细节、或“读一次、问多次”时才用 1M（<code>dsv41 --context 1048576</code>）；</li>
+        <li>只有需要记住全部细节、或“读一次、问多次”时才用 1M（<code>dsv41 --context 1048576</code>）；它启动服务时专家缓存自动限制为 10 GB，服务已在运行时按提示 <code>dsv41 restart --cache-gb 10</code>；</li>
         <li>闲置很久之后先 <code>dsv41 restart</code>。</li>
       </ul>
     </div>
@@ -516,11 +529,10 @@ dsv41 test [--quick]     # 验收测试</pre>
       </ul>
     </div>
     <div class="card">
-      <h3>下一步可以改进的</h3>
+      <h3>正在做的</h3>
       <ul>
-        <li>长会话定期存盘（比如每涨 10 万 token 一次），崩溃后最多重读二三十分钟；</li>
-        <li>查清分批读入为什么比一次性读入慢约 20%；</li>
-        <li>读入块从 4K 改成 8K（实测 +15%，1M 时要先解决一个 8 GB 的中间掩码）；</li>
+        <li>prefill 稀疏注意力 kernel：注意力每 8K 约 17 s，目标减半；</li>
+        <li>打分和按头求和合成一个 kernel（打分已到 GPU 峰值的 95%，收益有限）；</li>
         <li>读入后第一个输出 token 的冷缓存（每个请求 0.5–0.7 s）。</li>
       </ul>
     </div>
@@ -548,7 +560,7 @@ dsv41 test [--quick]     # 验收测试</pre>
 
 <footer class="foot">
   <span>DeepInfer-Mac · deepinfer-mac-dsv41-flash</span>
-  <span>2026-12-01</span>
+  <span>2026-12-01（下午更新：长上下文提速、定期存盘）</span>
   <span>前作：DSV41_MAC_REPORT.html（11-24）· DSV41_PIPELINE_REPORT.html（11-27）</span>
 </footer>
 </main>
