@@ -454,7 +454,7 @@ dsv41 test [--quick]     # 验收测试</pre>
       <thead><tr><th>检查</th><th>结果</th><th>时间</th></tr></thead>
       <tbody>
         <tr><td>验收 <code>dsv41 test</code>（整套）</td><td>15/16 通过；没过的是网站登录流程那一项，这一项不稳定，今天共跑 4 次过了 2 次（见下）</td><td class="num">12-01</td></tr>
-        <tr><td>引擎单元测试 <code>pytest tests/</code></td><td>84 项全部通过（含 indexer 快速路径、8K 分块、定期存盘的新测试）</td><td class="num">12-01</td></tr>
+        <tr><td>引擎单元测试 <code>pytest tests/</code></td><td>86 项全部通过（含 indexer 快速路径、8K 分块、定期存盘、融合注意力的新测试）</td><td class="num">12-01</td></tr>
         <tr><td>indexer 快速路径 vs 原实现</td><td>逐位相同：新增测试 21 项；真实 1M 会话状态上 40 次调用，0 差异</td><td class="num">12-01</td></tr>
         <tr><td>提速之后的验收</td><td><code>--quick</code> 7/7；<code>--only compact</code> 通过，441 s（早上 563 s）</td><td class="num">12-01</td></tr>
         <tr><td>服务端 API 回归</td><td>28 项通过（其中 2 项 6K / 12K 长提示在修好预读上限后通过）</td><td class="num">11-27</td></tr>
