@@ -8,6 +8,8 @@ usage: profile_real_state.py [--entry 14508cc9e0ce] [--chunk 4096] [--cache-gb 1
 22.4, score einsum + glue 16.4, head-sum 3.9, candidate blocks 1.3) + MoE 21.5 + attention 9.4 + other 6.5, peak
 footprint 33.4 GB; with 16 GB 91.4 s (MoE 25.2, attention 11.0, other 11.9; peak 38.6 GB, 2.8x the page reclaims):
 at long context the smaller expert cache is faster.
+With the fast indexer (DEEPINFER_FAST_INDEXER, default; 10 GB): 54.7 s (79.3 original) -- indexer 18.0 s (43.1): top-k
+1.9 (21.9), candidate blocks 0.03 (1.3), layers 24-36 0.09 (3.7), score einsum + glue 12.4 (16.1), head-sum 3.6.
 """
 from __future__ import annotations
 
@@ -71,9 +73,12 @@ def main() -> int:
             return out
         return w
 
-    orig = {k: getattr(M, k) for k in ("topk_positions", "index_head_sum", "select_candidate_blocks")}
-    for k, fn in orig.items():
-        setattr(M, k, wrap(k, fn))
+    # the original path's parts (model module) and the fast indexer's (ops module; DEEPINFER_FAST_INDEXER)
+    orig = {(M, k): getattr(M, k) for k in ("topk_positions", "index_head_sum", "select_candidate_blocks")}
+    orig.update({(M.ops, k): getattr(M.ops, k) for k in ("topk_sorted", "candidate_blocks")})
+    for (mod, k), fn in orig.items():
+        setattr(mod, k, wrap(k, fn))
+    names = [k for _, k in orig]
     o_idx, o_moe, o_attn = M.Attention._indexer, M.MoE.__call__, M.Attention.__call__
 
     def timed(name, fn):
@@ -98,14 +103,15 @@ def main() -> int:
     feed = time.perf_counter() - t
     idx = {k: round(v, 2) for k, v in sorted(acc.items()) if k.startswith("indexer_L")}
     total_idx = sum(acc[k] for k in acc if k.startswith("indexer_L"))
-    parts = {k: round(acc[k], 2) for k in orig}
-    r = {"context": n, "chunk": a.chunk, "feed_s": round(feed, 2), "indexer_s": round(total_idx, 2), "indexer_by_layer": idx,
-         "indexer_parts_s": {**parts, "score_einsum_and_glue": round(total_idx - sum(acc[k] for k in orig), 2)},
+    parts = {k: round(acc[k], 2) for k in names if calls[k]}
+    r = {"context": n, "chunk": a.chunk, "fast_indexer": M.Attention.FAST_INDEXER, "feed_s": round(feed, 2),
+         "indexer_s": round(total_idx, 2), "indexer_by_layer": idx,
+         "indexer_parts_s": {**parts, "score_einsum_and_glue": round(total_idx - sum(acc[k] for k in names), 2)},
          "calls": dict(calls), "moe_s": round(acc["moe"], 2),
          "attention_excl_indexer_s": round(acc["attention_incl_indexer"] - total_idx, 2),
          "other_s": round(feed - acc["attention_incl_indexer"] - acc["moe"], 2)}
     print("RESULT " + json.dumps(r), flush=True)
-    json.dump(r, open("/Users/loncheng/Models/logs/longctx/profile-real-state-20261201.json", "w"), indent=1)
+    json.dump(r, open(f"/Users/loncheng/Models/logs/longctx/profile-real-state-{'fast' if M.Attention.FAST_INDEXER else 'original'}-{int(a.cache_gb)}.json", "w"), indent=1)
     return 0
 
 

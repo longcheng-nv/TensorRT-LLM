@@ -193,6 +193,222 @@ def _index_head_sum_kernel():
     return mx.fast.metal_kernel(name="index_head_sum", input_names=["s", "w"], output_names=["out"], source=src)
 
 
+# ------------------------------------------------------------------------------ indexer top-k (radix select)
+
+TOPK_SEG = 8192  # keys per threadgroup in the top-k kernels
+
+_TOPK_HEADER = """
+inline uint idx_key(uint b, int p, int vis) {
+    // model.topk_positions' monotone 16-bit key of a bf16 score: -0 == +0, NaN == -inf; past `vis` the score is -inf
+    if (p >= vis) return 0x007Fu;
+    uint m = b & 0x7FFFu;
+    if (m > 0x7F80u) return 0x007Fu;
+    if (m == 0u) return 0x8000u;
+    return (b & 0x8000u) ? (0xFFFFu - b) : (b | 0x8000u);
+}
+"""
+
+
+def topk_sorted(score: mx.array, k: int, visible: mx.array | None = None) -> mx.array:
+    """The indexer's top-k as attention consumes it: for each row of score [R, T] (bf16 values; a float32 input must
+    hold bf16 values), the k best positions in model.topk_positions' total order (higher score first, the earlier
+    position on ties, -0 == +0, NaN never better than -inf), listed in ascending position order, with -1 for a pick
+    whose score is -inf or NaN or whose position is >= visible[r] (those scores count as -inf). k >= T lists every
+    position. Equals topk_positions -> sort -> the -inf / visible checks of Attention._index_block, element for element.
+
+    A radix select on the 16-bit key instead of a 64-bit (key, position) argpartition: an 8-bit histogram of the high
+    byte per segment, the threshold bucket, a histogram of the low byte inside it, then each segment writes its picks
+    in position order at an offset fixed by the counts (the threshold value's ties go to the earliest positions)."""
+    R, T = score.shape
+    s16 = (score if score.dtype == mx.bfloat16 else score.astype(mx.bfloat16)).view(mx.uint16)
+    vis = mx.full((R,), T, dtype=mx.int32) if visible is None else visible.astype(mx.int32).reshape(R)
+    if k >= T:
+        pos = mx.arange(T, dtype=mx.int32)[None, :]
+        m = s16 & 0x7FFF
+        ok = (m <= 0x7F80) & (s16 != 0xFF80) & (pos < vis[:, None])
+        out = mx.where(ok, pos, -1).astype(mx.int32)
+        return mx.concatenate([out, mx.full((R, k - T), -1, dtype=mx.int32)], axis=1) if k > T else out
+    S = -(-T // TOPK_SEG)
+    grid, tg = (256 * S, R, 1), (256, 1, 1)
+    hist, thresh, plan, write = _topk_kernels()
+    hist_hi = hist(inputs=[s16, vis, mx.zeros((R, 2), dtype=mx.int32)], template=[("SEG", TOPK_SEG), ("LO", False)],
+                   grid=grid, threadgroup=tg, output_shapes=[(R, S, 256)], output_dtypes=[mx.uint32])[0]
+    th = thresh(inputs=[hist_hi], template=[("KSEL", k)], grid=(256, R, 1), threadgroup=tg,
+                output_shapes=[(R, 2)], output_dtypes=[mx.int32])[0]
+    hist_lo = hist(inputs=[s16, vis, th], template=[("SEG", TOPK_SEG), ("LO", True)],
+                   grid=grid, threadgroup=tg, output_shapes=[(R, S, 256)], output_dtypes=[mx.uint32])[0]
+    pl, kth = plan(inputs=[hist_hi, hist_lo, th], template=[("KSEL", k)], grid=(256, R, 1), threadgroup=tg,
+                   output_shapes=[(R, S, 4), (R,)], output_dtypes=[mx.uint32, mx.uint32])
+    return write(inputs=[s16, vis, pl, kth], template=[("SEG", TOPK_SEG), ("KSEL", k)], grid=grid, threadgroup=tg,
+                 output_shapes=[(R, k)], output_dtypes=[mx.int32], init_value=-1)[0]
+
+
+def candidate_blocks(score: mx.array, visible: mx.array, topk_blocks: int, block: int) -> mx.array:
+    """model.select_candidate_blocks as block indices: [L, topk_blocks] int32, the kept blocks in ascending order and
+    -1 after them, instead of an [L, T] bool mask. score: [L, T] bf16 values; positions >= visible count as -inf."""
+    L, T = score.shape
+    s = score.astype(mx.bfloat16)
+    s = mx.where(mx.arange(T)[None, :] < visible[:, None], s, mx.array(-mx.inf, dtype=mx.bfloat16))
+    pad = -T % block
+    if pad:
+        s = mx.concatenate([s, mx.full((L, pad), -mx.inf, dtype=mx.bfloat16)], axis=-1)
+    bmax = s.reshape(L, -1, block).max(axis=-1)
+    nb = bmax.shape[-1]
+    last = (visible - 1) // block  # the query's own block always survives level one
+    bmax = mx.where(mx.arange(nb)[None, :] == last[:, None], mx.array(mx.inf, dtype=mx.bfloat16), bmax)
+    return topk_sorted(bmax, topk_blocks)
+
+
+@lru_cache(maxsize=None)
+def _topk_kernels():
+    hist = """
+        uint seg = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
+        uint tid = thread_position_in_threadgroup.x, tpg = threads_per_threadgroup.x;
+        uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        int T = s_shape[1];
+        int S = (T + SEG - 1) / SEG;
+        threadgroup atomic_uint h[8 * 256];
+        for (uint i = tid; i < 8u * 256u; i += tpg) atomic_store_explicit(&h[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int vis = vis_[r];
+        int hi = LO ? th[2 * r] : -1;
+        uint sub = (sg & 7u) * 256u;
+        int p0 = (int)seg * SEG, p1 = min(p0 + SEG, T);
+        for (int t0 = p0; t0 < p1; t0 += (int)tpg) {
+            int p = t0 + (int)tid;
+            uint key = p < p1 ? idx_key((uint)s[(size_t)r * T + p], p, vis) : 0u;
+            bool pend = p < p1 && (!LO || (int)(key >> 8) == hi);
+            uint bin = LO ? (key & 0xFFu) : (key >> 8);
+            // one atomic per distinct bin in the simdgroup: the scores crowd into a few buckets
+            while (simd_any(pend)) {
+                ulong m = (ulong)simd_ballot(pend);
+                ushort first = (ushort)ctz(m);
+                uint lead = simd_shuffle(bin, first);
+                bool mine = pend && bin == lead;
+                uint cnt = simd_sum(mine ? 1u : 0u);
+                if (lane == first) atomic_fetch_add_explicit(&h[sub + lead], cnt, memory_order_relaxed);
+                pend = pend && !mine;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = tid; b < 256u; b += tpg) {
+            uint c = 0u;
+            for (uint j = 0u; j < 8u; j++) c += atomic_load_explicit(&h[j * 256u + b], memory_order_relaxed);
+            out[((size_t)r * S + seg) * 256u + b] = c;
+        }
+    """
+    thresh = """
+        uint r = threadgroup_position_in_grid.y, b = thread_position_in_threadgroup.x;
+        int S = hist_shape[1];
+        threadgroup uint tot[256];
+        uint c = 0u;
+        for (int s = 0; s < S; s++) c += hist[((size_t)r * S + s) * 256u + b];
+        tot[b] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (b == 0u) {
+            uint acc = 0u; int H = 0;
+            for (int j = 255; j >= 0; j--) { if (acc + tot[j] >= (uint)KSEL) { H = j; break; } acc += tot[j]; }
+            th[2 * r] = H;
+            th[2 * r + 1] = (int)acc;  // keys in higher buckets
+        }
+    """
+    plan = """
+        uint r = threadgroup_position_in_grid.y, tid = thread_position_in_threadgroup.x;
+        int S = hist_hi_shape[1];
+        int H = th[2 * r];
+        threadgroup uint tot[256];
+        threadgroup int l_sh[1];
+        threadgroup uint g_sh[1];
+        uint c = 0u;
+        for (int s = 0; s < S; s++) c += hist_lo[((size_t)r * S + s) * 256u + tid];
+        tot[tid] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint acc = (uint)th[2 * r + 1]; int L = 0;
+            for (int j = 255; j >= 0; j--) { if (acc + tot[j] >= (uint)KSEL) { L = j; break; } acc += tot[j]; }
+            l_sh[0] = L;
+            g_sh[0] = acc;  // keys above the k-th one's
+            kth[r] = (uint)((H << 8) | L);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int L = l_sh[0];
+        for (int s = (int)tid; s < S; s += 256) {
+            size_t hb = ((size_t)r * S + s) * 256u;
+            uint g = 0u;
+            for (int j = H + 1; j < 256; j++) g += hist_hi[hb + j];
+            for (int j = L + 1; j < 256; j++) g += hist_lo[hb + j];
+            plan[((size_t)r * S + s) * 4u] = g;
+            plan[((size_t)r * S + s) * 4u + 1u] = hist_lo[hb + L];
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        if (tid == 0u) {
+            uint need = (uint)KSEL - g_sh[0], before = 0u, off = 0u;
+            for (int s = 0; s < S; s++) {
+                size_t q = ((size_t)r * S + s) * 4u;
+                uint g = plan[q], e = plan[q + 1u];
+                uint take = need > before ? min(need - before, e) : 0u;  // ties at the k-th key: earliest first
+                before += e;
+                plan[q] = take; plan[q + 1u] = off; plan[q + 2u] = g + take; plan[q + 3u] = 0u;
+                off += g + take;
+            }
+        }
+    """
+    write = """
+        uint seg = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
+        uint tid = thread_position_in_threadgroup.x, tpg = threads_per_threadgroup.x;
+        uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        uint nsg = (tpg + 31u) / 32u;
+        int T = s_shape[1];
+        int S = (T + SEG - 1) / SEG;
+        size_t pb = ((size_t)r * S + seg) * 4u;
+        uint want_eq = plan[pb], off = plan[pb + 1u], want = plan[pb + 2u];
+        if (want == 0u) return;
+        uint K = kth[r];
+        int vis = vis_[r];
+        threadgroup uint e_sg[32];
+        threadgroup uint s_sg[32];
+        threadgroup uint run[2];
+        if (tid == 0u) { run[0] = 0u; run[1] = 0u; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int p0 = (int)seg * SEG, p1 = min(p0 + SEG, T);
+        for (int t0 = p0; t0 < p1; t0 += (int)tpg) {
+            int p = t0 + (int)tid;
+            bool v = p < p1;
+            uint key = v ? idx_key((uint)s[(size_t)r * T + p], p, vis) : 0u;
+            bool gt = v && key > K, eq = v && key == K;
+            uint e_ex = simd_prefix_exclusive_sum(eq ? 1u : 0u);
+            uint e_tot = simd_sum(eq ? 1u : 0u);
+            if (lane == 0u) e_sg[sg] = e_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint e_off = 0u;
+            for (uint j = 0u; j < sg; j++) e_off += e_sg[j];
+            uint base_eq = run[0], base_out = run[1];
+            bool sel = gt || (eq && base_eq + e_off + e_ex < want_eq);
+            uint s_ex = simd_prefix_exclusive_sum(sel ? 1u : 0u);
+            uint s_tot = simd_sum(sel ? 1u : 0u);
+            if (lane == 0u) s_sg[sg] = s_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint s_off = 0u;
+            for (uint j = 0u; j < sg; j++) s_off += s_sg[j];
+            if (sel) out[(size_t)r * KSEL + off + base_out + s_off + s_ex] = key == 0x007Fu ? -1 : p;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint a = 0u, b = 0u;
+                for (uint j = 0u; j < nsg; j++) { a += e_sg[j]; b += s_sg[j]; }
+                run[0] = base_eq + a;
+                run[1] = base_out + b;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (run[1] >= want) break;
+        }
+    """
+    k = mx.fast.metal_kernel
+    return (k(name="topk_hist", input_names=["s", "vis_", "th"], output_names=["out"], source=hist, header=_TOPK_HEADER),
+            k(name="topk_thresh", input_names=["hist"], output_names=["th"], source=thresh),
+            k(name="topk_plan", input_names=["hist_hi", "hist_lo", "th"], output_names=["plan", "kth"], source=plan),
+            k(name="topk_write", input_names=["s", "vis_", "plan", "kth"], output_names=["out"], source=write, header=_TOPK_HEADER))
+
+
 def sparse_attn(q: mx.array, kv: mx.array, sink: mx.array, idxs: mx.array, scale: float, q_block: int = 128) -> mx.array:
     """kernel.sparse_attn for one sequence. q: [L, H, D]; kv: [N, D] (keys == values, MQA with a
     single latent head); idxs: [L, K] int32 into kv, -1 = empty slot; sink: [H] fp32 extra logit

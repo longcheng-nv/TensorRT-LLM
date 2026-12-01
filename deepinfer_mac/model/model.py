@@ -350,14 +350,29 @@ class Shared:
         self.comp: CompressorState | None = None
         self.index_k: Growable | None = None
         self.topk: mx.array | None = None
+        # level one of the two-level top-k, from the candidate source for the rows the layers after it see: with the
+        # fast indexer [rows, candidate_topk_blocks] int32 block indices (ascending, -1 after) for rows >= cand_from
+        # (a bounded-replay chunk's decoder rows; none when its decoder replays nothing), else an [rows, T] bool mask
         self.candidates: mx.array | None = None
+        self.cand_from = 0
 
 
 # ------------------------------------------------------------------------------ attention
 
 
+def _compact_candidates(a) -> bool:
+    """Whether the layers after the candidate source can score only the candidate blocks and still pick exactly what
+    scoring every key would: at least index_topk finite keys survive level one whenever some visible block is cut,
+    so no -inf key outside the candidates is ever picked (true for the model: 2047 * 8 + 1 >= 512)."""
+    return (a.candidate_topk_blocks - 1) * a.candidate_block_size + 1 >= a.index_topk
+
+
 class Attention:
     INDEX_SCORE_BUDGET = 1 << 27  # elements of the [rows, heads, T] indexer score per query block
+    # radix-select top-k (ops.topk_sorted), level-one candidates only for the rows that use them, as block indices, and
+    # candidate-only scoring after the candidate source; the same picks as the original path (DEEPINFER_FAST_INDEXER=0)
+    FAST_INDEXER = os.environ.get("DEEPINFER_FAST_INDEXER", "1") != "0"
+    CAND_ROW_BLOCK = 32  # rows per gather of candidate keys ([rows, topk_blocks * block, D] bf16)
 
     def __init__(self, a: Args, layer_id: int, d: dict, is_backbone: bool = True):
         self.a, self.layer_id = a, layer_id
@@ -430,12 +445,16 @@ class Attention:
         T = end // r
         index_k = sh.index_k.view(T).astype(mx.bfloat16)
         w = (self.i_weights_proj(x).astype(mx.float32) * (a.index_head_dim**-0.5 * a.index_n_heads**-0.5)).astype(mx.bfloat16)
+        fast = self.FAST_INDEXER
+        if fast and self.uses_candidates and _compact_candidates(a):
+            return self._index_candidates(q, w, visible, index_k, T, sh)
+        block = self._index_block_fast if fast else self._index_block
         # query blocks keep the [rows, heads, T] score tensor near 512 MB at long context
         QB = max(1, self.INDEX_SCORE_BUDGET // (a.index_n_heads * max(T, 1)))
         outs, cands = [], []
         for b0 in range(0, L, QB):
             b1 = min(L, b0 + QB)
-            idx, cand = self._index_block(q[b0:b1], w[b0:b1], visible[b0:b1], index_k, T, sh, b0, b1)
+            idx, cand = block(q[b0:b1], w[b0:b1], visible[b0:b1], index_k, T, sh, b0, b1)
             outs.append(idx)
             if cand is not None:
                 cands.append(cand)
@@ -471,6 +490,59 @@ class Attention:
             mx.eval(idx, *(() if cand is None else (cand,)))
         # decode (n == 1): stay lazy -- the sync here only serialized the GPU pipeline per index layer
         return idx, cand
+
+    def _index_block_fast(self, q, w, visible, index_k, T, sh: Shared, b0: int, b1: int):
+        """_index_block with ops.topk_sorted (radix select, already in the attention's order) and level-one candidates
+        only for rows >= sh.cand_from, as block indices when the layers after this one score only those."""
+        a = self.a
+        s = index_head_sum(mx.einsum("lhd,td->lht", q.astype(mx.bfloat16), index_k), w)  # [rows, T] bf16
+        n = q.shape[0]
+        cand = None
+        lo = max(b0, sh.cand_from)
+        if self.is_candidate_source and lo < b1:
+            sv, vv = s[lo - b0 :], visible[lo - b0 :]
+            if _compact_candidates(a):
+                cand = ops.candidate_blocks(sv, vv, a.candidate_topk_blocks, a.candidate_block_size)
+            else:  # small configs: the mask, for these rows only
+                sf = mx.where(mx.arange(T)[None, :] < vv[:, None], sv.astype(mx.float32), -mx.inf)
+                cand = select_candidate_blocks(sf, vv, a.candidate_topk_blocks, a.candidate_block_size)
+        elif self.uses_candidates:  # small configs: score every key, mask with the candidates of these rows
+            s = mx.where(sh.candidates[b0:b1], s, mx.array(-mx.inf, dtype=mx.bfloat16))
+        k = min(a.index_topk, T)
+        idx = ops.topk_sorted(s, k, visible)
+        if k < a.index_topk:
+            idx = mx.concatenate([idx, mx.full((n, a.index_topk - k), -1, dtype=mx.int32)], axis=-1)
+        if n > 1:
+            mx.eval(idx, *(() if cand is None else (cand,)))
+        return idx, cand
+
+    def _index_candidates(self, q, w, visible, index_k, T, sh: Shared):
+        """A layer after the candidate source scores only the keys of its rows' candidate blocks, as the official
+        engine does, instead of all T then masking: every other key is -inf there, and the compact columns keep
+        position order (blocks ascending, then the -1 slots), so the picks and their layout are the same."""
+        a = self.a
+        cb = sh.candidates  # [rows, topk_blocks] int32
+        n, nb = cb.shape
+        bs = a.candidate_block_size
+        k = min(a.index_topk, T)
+        offs = mx.arange(bs, dtype=mx.int32)
+        outs = []
+        for b0 in range(0, n, self.CAND_ROW_BLOCK):
+            b1 = min(n, b0 + self.CAND_ROW_BLOCK)
+            c = cb[b0:b1]
+            pos = (c[:, :, None] * bs + offs).reshape(b1 - b0, nb * bs)  # key positions, column by column
+            ok = mx.repeat(c >= 0, bs, axis=1) & (pos < visible[b0:b1, None])
+            keys = index_k[mx.clip(pos, 0, T - 1)]  # [rows, nb * bs, D]
+            s = index_head_sum(mx.einsum("lhd,lkd->lhk", q[b0:b1].astype(mx.bfloat16), keys), w[b0:b1])
+            s = mx.where(ok, s, mx.array(-mx.inf, dtype=mx.bfloat16))
+            cols = ops.topk_sorted(s, k)
+            idx = mx.where(cols >= 0, mx.take_along_axis(pos, mx.maximum(cols, 0), axis=-1), -1).astype(mx.int32)
+            if k < a.index_topk:
+                idx = mx.concatenate([idx, mx.full((b1 - b0, a.index_topk - k), -1, dtype=mx.int32)], axis=-1)
+            if n > 1:
+                mx.eval(idx)
+            outs.append(idx)
+        return outs[0] if len(outs) == 1 else mx.concatenate(outs)
 
     # -- forward
 
@@ -556,8 +628,8 @@ class Attention:
                             c.index_k.append(k)
                         sh.index_k = c.index_k
                     sh.topk = _all_keys(T, a.index_topk)
-                    if self.is_candidate_source:  # every block survives level one as well
-                        sh.candidates = _all_true(T)
+                    if self.is_candidate_source:  # every block survives level one as well (the users take this branch too)
+                        sh.candidates = None if self.FAST_INDEXER else _all_true(T)
                 else:
                     sh.topk = self._indexer(x, qr[None], latent, first_group, positions, sh, c, start + 1)
             if latent is not None:
@@ -1516,6 +1588,9 @@ class Transformer:
         pre_mix[:, 0] = 1.0
         sh = Shared()
         last_source = max(a.kv_source_layers)
+        fast_index = Attention.FAST_INDEXER
+        if fast_index and replay_from and a.candidate_source_layer >= last_source:
+            sh.cand_from = min(replay_from, L)  # level-one candidates only for the rows the decoder replays (none: L)
         hiddens = []
         for i, layer in enumerate(self.layers):
             if replay_from and i == last_source + 1 and replay_from >= L:
@@ -1525,7 +1600,7 @@ class Transformer:
                 h, pre_mix, positions = h[replay_from:], pre_mix[replay_from:], positions[replay_from:]
                 if sh.topk is not None:
                     sh.topk = sh.topk[replay_from:]
-                if sh.candidates is not None:
+                if sh.candidates is not None and not fast_index:  # the fast indexer made them for these rows only
                     sh.candidates = sh.candidates[replay_from:]
                 hash_ids = None if hash_ids is None else hash_ids[replay_from:]
                 image_mask = None if image_mask is None else image_mask[replay_from:]
