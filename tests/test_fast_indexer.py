@@ -200,3 +200,34 @@ def test_sliced_scoring_matches_original_blocks(budget):
         Attention.INDEX_SCORE_BUDGET = saved
     old = np.array(att._index_block(q, w, visible, keys, T, Shared(), 0, n)[0])
     assert np.array_equal(new, old)
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+def test_gathered_attention_matches_core(compressed):
+    """ops.gathered_attn (keys read by index, 8x8 MMA) == Attention._core's gather + fp32 GEMMs, bit for bit, at the
+    model's sizes (64 heads, D 512, 128 window + 512 compressed keys), masked slots included."""
+    rng = np.random.default_rng(3 + compressed)
+    L, H, D, W, C = 96, 64, 512, 128, 512
+    q = mx.array(rng.standard_normal((L, H, D)).astype(np.float32) * 0.6).astype(mx.bfloat16)
+    wsrc = mx.array(rng.standard_normal((700, D)).astype(np.float32) * 0.6).astype(mx.bfloat16)
+    comp = mx.array(rng.standard_normal((5000, D)).astype(np.float32) * 0.6).astype(mx.bfloat16)
+    widx = rng.integers(0, 700, size=(L, W))
+    widx[rng.random((L, W)) < 0.15] = -1
+    cidx = np.sort(rng.integers(0, 5000, size=(L, C)), axis=1)
+    cidx[rng.random((L, C)) < 0.1] = -1
+    widx, cidx = mx.array(widx.astype(np.int32)), (mx.array(cidx.astype(np.int32)) if compressed else None)
+    sink = mx.array(rng.standard_normal(H).astype(np.float32))
+    scale = D ** -0.5
+    g = wsrc[mx.maximum(widx, 0)]
+    valid = widx >= 0
+    if compressed:
+        g = mx.concatenate([g, comp[mx.maximum(cidx, 0)]], axis=1)
+        valid = mx.concatenate([valid, cidx >= 0], axis=1)
+    s = (q.astype(mx.float32) @ g.astype(mx.float32).swapaxes(-1, -2)) * scale
+    s = mx.where(valid[:, None, :], s, -mx.inf)
+    m = mx.maximum(s.max(-1, keepdims=True), -1e30)
+    p = mx.exp(s - m)
+    denom = p.sum(-1, keepdims=True) + mx.exp(sink[None, :, None] - m)
+    ref = ((p.astype(mx.bfloat16).astype(mx.float32) @ g.astype(mx.float32)) / denom).astype(mx.bfloat16)
+    got = ops.gathered_attn(q, wsrc, widx, comp if compressed else None, cidx, sink, scale)
+    assert np.array_equal(np.array(got.view(mx.uint16)), np.array(ref.view(mx.uint16)))

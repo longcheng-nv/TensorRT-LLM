@@ -131,6 +131,7 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
   - **8K 读入块：** 读入块从 4K 改成 8K（`DEEPINFER_PREFILL_CHUNK`），每次读进来的专家摊到两倍的行上。末尾不超过 1/8 块的剩余并进最后一块，agent 一步新增 8.2K token 只读一次，不再单独读一个 140 token 的小块。
   - **长窗口限制专家缓存：** 窗口超过 256K 时，`dsv41` 启动服务会把专家缓存限制在 10 GB（`DSV41_LONG_CACHE_GB`）。服务已在运行、缓存更大时，会提示 `dsv41 restart --cache-gb 10`。
   - **indexer 重排：** 每次 64 行、按 key 分片打分，按头求和的 kernel 每个线程处理 4 个 key。
+  - **prefill 注意力：** 窗口和压缩 key 按下标直接读进 8×8 矩阵乘（`DEEPINFER_FUSED_PREFILL_ATTN`），不再先 gather 成 `[行, key, 512]` 再转 fp32；结果逐位相同（真实状态上 1,382 个查询块比对），注意力时间 −14%（每 8K 约省 5 秒）。
 
   实测：
   - **100 万上下文、新增 8K token：** 默认配置（16 GB、4K 块）107.8 秒，16 GB 加 8K 块 99.4 秒，10 GB 加 8K 块 90.0 秒（峰值内存 38.4 → 31.8 GB）。

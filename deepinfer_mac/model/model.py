@@ -573,11 +573,36 @@ class Attention:
         o = act_quant(o.reshape(o.shape[0], a.o_groups, -1))
         return self.wo_b(self.wo_a(o))
 
+    def _out(self, o, cos, sin):
+        """_core's tail: inverse RoPE, act-quant and the output projections of the attention output o [L, H, D]."""
+        a = self.a
+        o = rope_tail(o, (cos, sin), a.rope_head_dim, inverse=True)
+        o = act_quant(o.reshape(o.shape[0], a.o_groups, -1))
+        return self.wo_b(self.wo_a(o))
+
     def _compiled(self):
         if not hasattr(self, "_proj_c"):
             self._proj_c = mx.compile(self._proj)
             self._core_c = mx.compile(self._core)
+            self._out_c = mx.compile(self._out)
         return self._proj_c, self._core_c
+
+    # prefill: the attention math reads the window and compressed keys by index (ops.gathered_attn) instead of
+    # gathering [rows, keys, D] and converting it to fp32; same values bit for bit (DEEPINFER_FUSED_PREFILL_ATTN=0: off)
+    FUSED_ATTN = os.environ.get("DEEPINFER_FUSED_PREFILL_ATTN", "1") != "0"
+
+    def _attend(self, q, wsrc, wi, comp, ci, cos, sin):
+        """One query block's attention over its window keys (wsrc[wi]) and compressed keys (comp[ci]), through the
+        output projections."""
+        K = wi.shape[1] + (0 if ci is None else ci.shape[1])
+        if self.FUSED_ATTN and q.dtype == mx.bfloat16 and ops.gathered_attn_ok(q.shape[1], q.shape[2], K):
+            o = ops.gathered_attn(q, wsrc, wi, comp, ci, self.sink, self.scale)
+            return self._out_c(o, cos, sin)
+        g, valid = wsrc[mx.maximum(wi, 0)], wi >= 0
+        if ci is not None:
+            g = mx.concatenate([g, comp[mx.maximum(ci, 0)]], axis=1)
+            valid = mx.concatenate([valid, ci >= 0], axis=1)
+        return self._core_c(q, g, valid, cos, sin)
 
     Q_BLOCK = 128
     MK = True  # fused decode attention (mk.py): projections, sparse attention, output projections
@@ -663,7 +688,7 @@ class Attention:
         L = x.shape[0]
         if L == 1 and self.MK and self.wq_a_kv.merged and self.wq_a_kv.mode == "mxfp8" and _mk_supported(self.a):
             return self._decode_mk(x, positions, st, ring, sh, start, floor)
-        proj, core = self._compiled()
+        proj, _ = self._compiled()
         cos, sin = self.rope.cos_sin(positions)
         qr, q, kv = proj(x, cos, sin)
 
@@ -695,15 +720,11 @@ class Attention:
             cidx = sh.topk
 
         outs = []
+        comp = sh.comp.kv.buf if cidx is not None else None
         for b0 in range(0, L, self.Q_BLOCK):
             b1 = min(L, b0 + self.Q_BLOCK)
-            wi = widx[b0:b1]
-            g, valid = wsrc[mx.maximum(wi, 0)], wi >= 0
-            if cidx is not None:
-                ci = cidx[b0:b1]
-                g = mx.concatenate([g, sh.comp.kv.buf[mx.maximum(ci, 0)]], axis=1)
-                valid = mx.concatenate([valid, ci >= 0], axis=1)
-            outs.append(core(q[b0:b1], g, valid, cos[b0:b1], sin[b0:b1]))
+            ci = cidx[b0:b1] if cidx is not None else None
+            outs.append(self._attend(q[b0:b1], wsrc, widx[b0:b1], comp, ci, cos[b0:b1], sin[b0:b1]))
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs)
 
         # update the ring with this chunk's newest `win` tokens. Built functionally (no in-place

@@ -422,6 +422,118 @@ def _topk_kernels():
             k(name="topk_write", input_names=["s", "vis_", "plan", "kth"], output_names=["out"], source=write, header=_TOPK_HEADER))
 
 
+# ------------------------------------------------------------------------------ prefill sparse attention (gathered keys)
+
+def gathered_attn(q: mx.array, wsrc: mx.array, widx: mx.array, comp: mx.array | None, cidx: mx.array | None,
+                  sink: mx.array, scale: float) -> mx.array:
+    """Attention._core's attention math without materializing the gathered keys: q [L, H, D] bf16 (H % 8 == 0,
+    D % 64 == 0); keys == values, row k of query l = wsrc[widx[l, k]] for k < W, comp[cidx[l, k - W]] after
+    (index -1: masked, row 0 read as the reference does); sink [H] f32. Returns [L, H, D] bf16, like
+    ((p.bf16 @ g) / denom) with fp32 scores and fp32 sums: the q.k and p.v products are exact in fp32 and only the
+    summation order differs from the batched GEMMs (8x8 simdgroup MMA over fp32 fragments, as MLX's own bf16 GEMM)."""
+    L, H, D = q.shape
+    W = widx.shape[1]
+    C = 0 if cidx is None else cidx.shape[1]
+    K = W + C
+    assert gathered_attn_ok(H, D, K), (H, D, K)
+    comp_ = wsrc if comp is None else comp  # same address space as wsrc in the kernels' key-row selection
+    cidx_ = widx if cidx is None else cidx  # unused when C == 0
+    scores, pv = _gathered_kernels()
+    s = scores(inputs=[q, wsrc, widx, comp_, cidx_], template=[("NC", C)], grid=(256 * (K // 64), L, 1),
+               threadgroup=(256, 1, 1), output_shapes=[(L, H, K)], output_dtypes=[mx.float32])[0]
+    s = s * scale
+    valid = widx >= 0 if cidx is None else mx.concatenate([widx >= 0, cidx >= 0], axis=1)
+    s = mx.where(valid[:, None, :], s, -mx.inf)
+    m = mx.maximum(s.max(-1, keepdims=True), -1e30)
+    p = mx.exp(s - m)
+    denom = p.sum(-1, keepdims=True) + mx.exp(sink[None, :, None] - m)
+    o = pv(inputs=[p.astype(mx.bfloat16), wsrc, widx, comp_, cidx_], template=[("NC", C)], grid=(256 * (D // 64), L, 1),
+           threadgroup=(256, 1, 1), output_shapes=[(L, H, D)], output_dtypes=[mx.float32])[0]
+    return (o / denom).astype(q.dtype)
+
+
+def gathered_attn_ok(H: int, D: int, K: int) -> bool:
+    """The shapes gathered_attn's kernels take: 64 heads, D and the key count in whole 64-wide tiles."""
+    return H == 64 and D % 64 == 0 and K % 64 == 0
+
+
+@lru_cache(maxsize=None)
+def _gathered_kernels():
+    # key row of query r at slot k: window slots read wsrc, compressed slots comp; index -1 reads row 0 (then masked)
+    header = """
+    #define KEY_ROW(r, k) ((k) < W ? wsrc + (size_t)max((int)widx[(r) * W + (k)], 0) * D \\
+                                   : comp + (size_t)max((int)cidx[(r) * C + ((k) - W)], 0) * D)
+    """
+    scores = """
+        // threadgroup: query row r, 64 keys [64 kr, 64 kr + 64), all 64 heads; simdgroup sg: heads [8 sg, 8 sg + 8)
+        uint kr = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
+        uint tid = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
+        const int H = 64, D = q_shape[2], W = widx_shape[1], C = NC, K = W + C;
+        threadgroup float qs[64 * 32];
+        threadgroup float ks[64 * 32];
+        simdgroup_float8x8 acc[8];
+        for (int n = 0; n < 8; n++) acc[n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        uint row = tid / 4, part = (tid % 4) * 8;  // staging: 64 rows x 32 columns, 8 per thread
+        const device bfloat16_t* kp = KEY_ROW(r, (int)(kr * 64 + row));
+        const device bfloat16_t* qp = q + ((size_t)r * H + row) * D;
+        for (int d0 = 0; d0 < D; d0 += 32) {
+            for (int j = 0; j < 8; j++) {
+                qs[row * 32 + part + j] = static_cast<float>(qp[d0 + part + j]);
+                ks[row * 32 + part + j] = static_cast<float>(kp[d0 + part + j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = 0; j < 4; j++) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, qs + (8 * sg) * 32 + 8 * j, 32);
+                for (int n = 0; n < 8; n++) {
+                    simdgroup_float8x8 b;
+                    simdgroup_load(b, ks + (8 * n) * 32 + 8 * j, 32, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc[n], a, b, acc[n]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device float* op = out + ((size_t)r * H + 8 * sg) * K + kr * 64;
+        for (int n = 0; n < 8; n++) simdgroup_store(acc[n], op + 8 * n, K);
+    """
+    pv = """
+        // threadgroup: query row r, output dims [64 dr, 64 dr + 64), all 64 heads; simdgroup sg: heads [8 sg, 8 sg + 8)
+        uint dr = threadgroup_position_in_grid.x, r = threadgroup_position_in_grid.y;
+        uint tid = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
+        const int H = 64, D = wsrc_shape[1], W = widx_shape[1], C = NC, K = W + C;
+        threadgroup float ps[64 * 32];
+        threadgroup float vs[32 * 64];
+        simdgroup_float8x8 acc[8];
+        for (int n = 0; n < 8; n++) acc[n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        uint ph = tid / 4, pk = (tid % 4) * 8;        // p staging: 64 heads x 32 keys
+        uint vk = tid / 8, vd = (tid % 8) * 8;        // v staging: 32 keys x 64 dims
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            const device bfloat16_t* pp = p + ((size_t)r * H + ph) * K + k0 + pk;
+            const device bfloat16_t* kp = KEY_ROW(r, k0 + (int)vk) + dr * 64 + vd;
+            for (int j = 0; j < 8; j++) {
+                ps[ph * 32 + pk + j] = static_cast<float>(pp[j]);
+                vs[vk * 64 + vd + j] = static_cast<float>(kp[j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = 0; j < 4; j++) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, ps + (8 * sg) * 32 + 8 * j, 32);
+                for (int n = 0; n < 8; n++) {
+                    simdgroup_float8x8 b;
+                    simdgroup_load(b, vs + (8 * j) * 64 + 8 * n, 64);
+                    simdgroup_multiply_accumulate(acc[n], a, b, acc[n]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        device float* op = out + ((size_t)r * H + 8 * sg) * D + dr * 64;
+        for (int n = 0; n < 8; n++) simdgroup_store(acc[n], op + 8 * n, D);
+    """
+    k = mx.fast.metal_kernel
+    return (k(name="gathered_scores", input_names=["q", "wsrc", "widx", "comp", "cidx"], output_names=["out"], source=scores, header=header),
+            k(name="gathered_pv", input_names=["p", "wsrc", "widx", "comp", "cidx"], output_names=["out"], source=pv, header=header))
+
+
 def sparse_attn(q: mx.array, kv: mx.array, sink: mx.array, idxs: mx.array, scale: float, q_block: int = 128) -> mx.array:
     """kernel.sparse_attn for one sequence. q: [L, H, D]; kv: [N, D] (keys == values, MQA with a
     single latent head); idxs: [L, K] int32 into kv, -1 = empty slot; sink: [H] fp32 extra logit
