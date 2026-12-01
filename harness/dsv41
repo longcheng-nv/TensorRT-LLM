@@ -16,7 +16,7 @@
 #
 # Environment: DSV41_CACHE_GB (6-16, default: doctor's estimate from free memory), DSV41_MODE
 # (fast|lossless), DSV41_EFFORT (= --effort of the agent and web UI), DSV41_CONTEXT (context window
-# the agent plans for, 131072), DSV41_MAX_TOKENS (output cap of one model step, 16384),
+# the agent plans for, 262144), DSV41_MAX_TOKENS (output cap of one model step, 16384),
 # DSV41_COMPACT_HEADROOM (compaction summary budget, default DSV41_CONTEXT/8), DSV41_PORT (8000),
 # DSH_PERMISSION_MODE (workspace-write), DSV41_KV_CACHE (1: the server keeps conversation states on SSD in
 # DSV41_KV_DIR, default ~/Models/dsh/kvcache, up to DSV41_KV_GB, default 20; 0 = off).
@@ -188,7 +188,7 @@ case "$cmd" in
     split_server_args "$@"
     start_server ${sargs[@]+"${sargs[@]}"}
     set -- ${rest[@]+"${rest[@]}"}
-    export DSV41_CONTEXT="${DSV41_CONTEXT:-131072}" DSV41_MAX_TOKENS="${DSV41_MAX_TOKENS:-16384}"
+    export DSV41_CONTEXT="${DSV41_CONTEXT:-262144}" DSV41_MAX_TOKENS="${DSV41_MAX_TOKENS:-16384}"
     # its own home: the web profile stores sessions zstd-compressed and refuses to start on a root
     # that holds the terminal agent's plain .jsonl sessions
     export DSH_HOME="${DSV41_WEB_HOME:-$DSH_ROOT/home-web}"

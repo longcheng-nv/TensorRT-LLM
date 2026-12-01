@@ -6,16 +6,18 @@
 #
 # Environment knobs (set by harness/dsv41):
 #   DEEPSEEK_BASE_URL     local server root, e.g. http://127.0.0.1:8000  (adapter appends /v1/messages)
-#   DSV41_CONTEXT         context window the harness plans for, default 131072 (compaction below)
+#   DSV41_CONTEXT         context window the harness plans for, default 262144 (compaction below)
 #   DSV41_MAX_TOKENS      output cap per model request, default 16384
 #   DSV41_EFFORT          the session's reasoning effort (off|low|high|max), default low
 #   DSV41_COMPACT_HEADROOM  compaction summary budget, default DSV41_CONTEXT / 8
 #   DSH_PERMISSION_MODE   read-only | workspace-write (default) | danger-full-access
 
-# Local endpoint: a 128K window (the server takes 256K; the model, YaRN-extended, 1M; retrieval past
-# 64K checked with mac-deploy-tests/long_context_check.py), a bounded output cap, and the 48 h
-# stream-idle budget the shipped profile already uses. Cold prefill runs ~133 tok/s (a 107K prompt:
-# 13.4 min); within a session only the new tokens of each step are read.
+# Local endpoint: a 256K window by default since 2026-12-01, 128K before (the server and the model,
+# YaRN-extended, take 1M; quality checked to 1M with mac-deploy-tests/long_context_check.py and
+# multiturn_context_check.py), a bounded output cap, and the 48 h stream-idle budget the shipped
+# profile already uses. Cold prefill runs ~85-135 tok/s (250K: 35 min); within a session only the
+# new tokens of each step are read. A step at 125K-250K is ~10% slower than below 125K, and
+# compaction comes less than half as often as with a 128K window.
 # reasoningEffort is the default of requests that name no effort (agent steps always name the
 # session's); context compaction is one, and the effort is the first line of the rendered system
 # prompt ("Reasoning Effort: 50"), so a summary request at another effort would re-read the whole
@@ -24,14 +26,14 @@
   name: '@deepseek-ai/dsh-llm-deepseek-api-key'
   config:
     apiKeyEnv: DEEPSEEK_API_KEY
-    defaultContextWindow: !!js Number(process.env.DSV41_CONTEXT ?? 131072)
+    defaultContextWindow: !!js Number(process.env.DSV41_CONTEXT ?? 262144)
     maxTokens: !!js Number(process.env.DSV41_MAX_TOKENS ?? 16384)
     reasoningEffort: !!js process.env.DSV41_EFFORT ?? 'low'
     streamIdleTimeoutMs: 172800000
     models:
       - id: deepseek-flash
         name: DeepSeek-V4.1-Flash (local DeepInfer-Mac)
-        contextWindow: !!js Number(process.env.DSV41_CONTEXT ?? 131072)
+        contextWindow: !!js Number(process.env.DSV41_CONTEXT ?? 262144)
         maxTokens: !!js Number(process.env.DSV41_MAX_TOKENS ?? 16384)
         inputModalities: [text, image]
         systemPromptUpdate: in-history
@@ -45,15 +47,15 @@
 # (pruner below), then the older history is summarized by the model itself and the newest ~16% of
 # the window stays verbatim, at most 32K (the retained part is prefilled again after a summary: 16% of a 1M
 # window would be 165K tokens, ~20 min). 64K window + 16K output: threshold 40,960; 128K: 98,304 (18K
-# kept); 256K: 209,715; 1M: 838,860 (32K kept).
+# kept); 256K (the default): 209,715 (32K kept); 1M: 838,860 (32K kept).
 - id: compaction-basic
   name: '@deepseek-ai/dsh-compaction-basic'
   config:
     headroomTokens: !!js >-
       Number(process.env.DSV41_COMPACT_HEADROOM ??
-      Math.floor(Number(process.env.DSV41_CONTEXT ?? 131072) / 8))
+      Math.floor(Number(process.env.DSV41_CONTEXT ?? 262144) / 8))
     retainTokens: !!js >-
-      Math.min(32768, Math.floor((Number(process.env.DSV41_CONTEXT ?? 131072) -
+      Math.min(32768, Math.floor((Number(process.env.DSV41_CONTEXT ?? 262144) -
       Number(process.env.DSV41_MAX_TOKENS ?? 16384)) * 0.16))
 
 # The first, cheap step under pressure (as in the web profile): tool outputs over 8,192 chars keep

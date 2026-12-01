@@ -965,7 +965,7 @@ def main(argv=None) -> int:
     ap.add_argument("--image", action="append", default=[], help="attach an image to the first --prompt")
     ap.add_argument("--resume", nargs="?", const="last", help="resume a session of this directory (id, or the last one)")
     ap.add_argument("--effort", choices=EFFORTS, default=os.environ.get("DSV41_EFFORT", "low"))
-    ap.add_argument("--context", type=int, default=int(os.environ.get("DSV41_CONTEXT", 131072)))
+    ap.add_argument("--context", type=int, default=int(os.environ.get("DSV41_CONTEXT", 262144)))
     ap.add_argument("--max-tokens", type=int, default=int(os.environ.get("DSV41_MAX_TOKENS", 16384)))
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--full-access", dest="permission", action="store_const", const="danger-full-access")
