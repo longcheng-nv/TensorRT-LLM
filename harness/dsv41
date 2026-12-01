@@ -14,7 +14,8 @@
 #                /effort E. For serve/restart it is the default of API requests that name no effort
 #                (without it the API default, high).
 #
-# Environment: DSV41_CACHE_GB (6-16, default: doctor's estimate from free memory), DSV41_MODE
+# Environment: DSV41_CACHE_GB (6-16, default: doctor's estimate from free memory, at most DSV41_LONG_CACHE_GB = 10
+# when the agent's window (--context / DSV41_CONTEXT) is past 256K), DSV41_MODE
 # (fast|lossless), DSV41_EFFORT (= --effort of the agent and web UI), DSV41_CONTEXT (context window
 # the agent plans for, 262144), DSV41_MAX_TOKENS (output cap of one model step, 16384),
 # DSV41_COMPACT_HEADROOM (compaction summary budget, default DSV41_CONTEXT/8), DSV41_PORT (8000),
@@ -71,11 +72,19 @@ start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
     esac
     shift
   done
+  # a window past 256K: a smaller expert cache leaves room for the long session's state (2026-12-01, 8K new tokens at
+  # 1M context: 10 GB 90 s vs 16 GB 103 s -- memory pressure; DSV41_LONG_CACHE_GB)
+  local ctx="${DSV41_WANT_CONTEXT:-${DSV41_CONTEXT:-262144}}" long_cap="${DSV41_LONG_CACHE_GB:-10}"
+  local long=0; [ "$ctx" -gt 262144 ] 2>/dev/null && long=1
   if up; then
-    local running running_effort
+    local running running_effort running_cache
     running="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"
     running_effort="$(cat "$RUN/server.effort" 2>/dev/null || true)"
+    running_cache="$(cat "$RUN/server.cache_gb" 2>/dev/null || echo 0)"
     say "模型服务已在运行：${BASE}，$(mode_label "$running")"
+    if [ "$long" = 1 ] && [ -z "$cache" ] && awk -v c="$running_cache" -v m="$long_cap" 'BEGIN { exit !(c > m) }'; then
+      say "  提示：窗口 ${ctx} 超过 256K，专家缓存 ${long_cap} GB 比现在的 ${running_cache} GB 快约 10%（内存压力小）；要换请运行：dsv41 restart --cache-gb ${long_cap}"
+    fi
     if [ "$running" != unknown ] && [ "$running" != "$mode" ] && [ -n "${DSV41_MODE_EXPLICIT:-}" ]; then
       say "  注意：你要的是 $mode 模式，切换请运行：dsv41 restart --$mode"
     fi
@@ -90,9 +99,11 @@ start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
   else
     local doc; doc="$("$PY_ENGINE" -m deepinfer_mac doctor --model "$MODEL_DIR" 2>&1)" || true
     grep -q "conversion: complete" <<<"$doc" || { say "$doc"; die "doctor 未显示 conversion complete，不能启动推理"; }
-    if [ -z "$cache" ]; then   # doctor's estimate from free memory, kept inside 6-16 GB
+    if [ -z "$cache" ]; then   # doctor's estimate from free memory, kept inside 6-16 GB (long windows: <= DSV41_LONG_CACHE_GB)
       cache="$(sed -n 's/.*expert cache would be: \([0-9.]*\) GB.*/\1/p' <<<"$doc" | head -1)"
-      cache="$(awk -v c="${cache:-8}" 'BEGIN { c = int(c); if (c < 6) c = 6; if (c > 16) c = 16; print c }')"
+      local top=16; [ "$long" = 1 ] && top="$long_cap"
+      cache="$(awk -v c="${cache:-8}" -v t="$top" 'BEGIN { c = int(c); if (c < 6) c = 6; if (c > t) c = t; print c }')"
+      [ "$long" = 1 ] && say "窗口 ${ctx} 超过 256K：专家缓存最多 ${long_cap} GB（长会话的状态要占内存，缓存小反而快）"
     fi
     awk -v c="$cache" 'BEGIN { exit !(c >= 6 && c <= 16) }' || die "--cache-gb 必须在 6–16 之间（当前 ${cache}）"
     local flag=(); [ "$mode" = lossless ] && flag=(--lossless)
@@ -170,6 +181,8 @@ split_server_args() {   # server flags -> sargs[], --effort -> DSV41_EFFORT, eve
       --cache-gb=*) sargs+=("$1") ;;
       --effort) check_effort "${2:-}"; export DSV41_EFFORT="$2"; shift ;;
       --effort=*) check_effort "${1#*=}"; export DSV41_EFFORT="${1#*=}" ;;
+      --context) rest+=("$1" "${2:-}"); export DSV41_WANT_CONTEXT="${2:-}"; shift ;;  # the agent's; sizes the cache
+      --context=*) rest+=("$1"); export DSV41_WANT_CONTEXT="${1#*=}" ;;
       *) rest+=("$1") ;;
     esac
     shift

@@ -4,7 +4,7 @@
   decode  ms per token with DEEPINFER_FAST_INDEXER on and off, each on a fresh load of the state, with the expert bytes
           read per token (decode time follows them; compare at similar reads)
 
-usage: check_fast_indexer.py [--entry 14508cc9e0ce] [--cache-gb 10] [--decode 24]
+usage: check_fast_indexer.py [--entry ID] [--cache-gb 10] [--decode 24]
 
 2026-12-01 (fast decode mode, 10 GB): 44 indexer calls (layers 2/8/14/20 in both chunks, 24-36 in the last chunk's
 140 rows, all 8 in 4 decode tokens), no difference. Decode at 993K: 114.6-119.1 ms/token fast vs 133.8 original at
@@ -30,7 +30,7 @@ CAPTURE = "/Users/loncheng/Models/logs/mk/agent/capture-20261127.jsonl"
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--entry", default="14508cc9e0ce")
+    ap.add_argument("--entry", default=None, help="state directory in the store (default: the longest saved state)")
     ap.add_argument("--cache-gb", type=float, default=10.0)
     ap.add_argument("--decode", type=int, default=24)
     a = ap.parse_args()
@@ -44,7 +44,8 @@ def main() -> int:
     print(decode_mode(build_parser().parse_args(["bench", "--cache-gb", str(a.cache_gb)])), flush=True)
     llm = LLM(MODEL, expert_cache_gb=a.cache_gb, kv_dir=STORE)
     stats = llm.weights.experts.stats
-    entry_dir = next(STORE.glob(f"*/{a.entry}"))
+    entry_dir = (next(STORE.glob(f"*/{a.entry}")) if a.entry else
+                 max((d for d in STORE.glob("*/*") if (d / "tokens.npy").exists()), key=lambda d: (d / "tokens.npy").stat().st_size))
     saved = np.load(entry_dir / "tokens.npy").tolist()
     toks = [int(t) for line in open(CAPTURE) for t in json.loads(line)["prompt"]]
     body = toks[5000 : 5000 + 4396]  # chunks: 4,096 (decoder skipped) + 300 (the last 140 replayed)

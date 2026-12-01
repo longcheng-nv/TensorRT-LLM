@@ -373,6 +373,7 @@ class Attention:
     # candidate-only scoring after the candidate source; the same picks as the original path (DEEPINFER_FAST_INDEXER=0)
     FAST_INDEXER = os.environ.get("DEEPINFER_FAST_INDEXER", "1") != "0"
     CAND_ROW_BLOCK = 32  # rows per gather of candidate keys ([rows, topk_blocks * block, D] bf16)
+    INDEX_ROW_BLOCK = 64  # fast path: query rows per top-k (scores built in key slices; 1M keys: [64, T] bf16 = 128 MB)
 
     def __init__(self, a: Args, layer_id: int, d: dict, is_backbone: bool = True):
         self.a, self.layer_id = a, layer_id
@@ -449,8 +450,9 @@ class Attention:
         if fast and self.uses_candidates and _compact_candidates(a):
             return self._index_candidates(q, w, visible, index_k, T, sh)
         block = self._index_block_fast if fast else self._index_block
-        # query blocks keep the [rows, heads, T] score tensor near 512 MB at long context
-        QB = max(1, self.INDEX_SCORE_BUDGET // (a.index_n_heads * max(T, 1)))
+        # query blocks keep the [rows, heads, T] score tensor near 512 MB at long context; the fast path takes
+        # INDEX_ROW_BLOCK rows at a time and scores them in key slices of that size instead (one top-k per row block)
+        QB = self.INDEX_ROW_BLOCK if fast else max(1, self.INDEX_SCORE_BUDGET // (a.index_n_heads * max(T, 1)))
         outs, cands = [], []
         for b0 in range(0, L, QB):
             b1 = min(L, b0 + QB)
@@ -495,8 +497,11 @@ class Attention:
         """_index_block with ops.topk_sorted (radix select, already in the attention's order) and level-one candidates
         only for rows >= sh.cand_from, as block indices when the layers after this one score only those."""
         a = self.a
-        s = index_head_sum(mx.einsum("lhd,td->lht", q.astype(mx.bfloat16), index_k), w)  # [rows, T] bf16
         n = q.shape[0]
+        qb = q.astype(mx.bfloat16)
+        tc = max(1, self.INDEX_SCORE_BUDGET // (n * a.index_n_heads))  # keys per slice: [rows, heads, tc] stays in budget
+        parts = [index_head_sum(mx.einsum("lhd,td->lht", qb, index_k[t0 : t0 + tc]), w) for t0 in range(0, T, tc)]
+        s = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)  # [rows, T] bf16
         cand = None
         lo = max(b0, sh.cand_from)
         if self.is_candidate_source and lo < b1:

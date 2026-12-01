@@ -172,23 +172,36 @@ def index_head_sum(s: mx.array, w: mx.array) -> mx.array:
     rounded q.k), w [R, H] bf16 -> [R, T] bf16. One pass instead of three over the [R, H, T]
     tensor (16x faster at 32K keys); the same per-element roundings as the elementwise form."""
     R, H, T = s.shape
-    return _index_head_sum_kernel()(
-        inputs=[s, w], grid=(T, R, 1), threadgroup=(256, 1, 1), output_shapes=[(R, T)], output_dtypes=[mx.bfloat16]
+    return _index_head_sum_kernel()(  # 4 keys per thread: 1.47 -> 1.28 ms for [4, 32, 1M] (same sums, same order)
+        inputs=[s, w], grid=((T + 3) // 4, R, 1), threadgroup=(256, 1, 1), output_shapes=[(R, T)], output_dtypes=[mx.bfloat16]
     )[0]
 
 
 @lru_cache(maxsize=None)
 def _index_head_sum_kernel():
     src = """
-        uint r = thread_position_in_grid.y, t = thread_position_in_grid.x;
+        uint r = thread_position_in_grid.y, t0 = thread_position_in_grid.x * 4u;
         int H = s_shape[1], T = s_shape[2];
-        if (t >= (uint)T) return;
-        float acc = 0.0f;
+        if (t0 >= (uint)T) return;
+        uint nt = min(4u, (uint)T - t0);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (int h = 0; h < H; h++) {
-            float x = static_cast<float>(s[((size_t)r * H + h) * T + t]);
-            acc += static_cast<float>(static_cast<bfloat16_t>(max(x, 0.0f) * static_cast<float>(w[r * H + h])));
+            float wh = static_cast<float>(w[r * H + h]);
+            size_t b = ((size_t)r * H + h) * T + t0;
+            float x0 = static_cast<float>(s[b]);
+            float x1 = nt > 1u ? static_cast<float>(s[b + 1]) : 0.0f;
+            float x2 = nt > 2u ? static_cast<float>(s[b + 2]) : 0.0f;
+            float x3 = nt > 3u ? static_cast<float>(s[b + 3]) : 0.0f;
+            a0 += static_cast<float>(static_cast<bfloat16_t>(max(x0, 0.0f) * wh));
+            a1 += static_cast<float>(static_cast<bfloat16_t>(max(x1, 0.0f) * wh));
+            a2 += static_cast<float>(static_cast<bfloat16_t>(max(x2, 0.0f) * wh));
+            a3 += static_cast<float>(static_cast<bfloat16_t>(max(x3, 0.0f) * wh));
         }
-        out[(size_t)r * T + t] = static_cast<bfloat16_t>(acc);
+        size_t o = (size_t)r * T + t0;
+        out[o] = static_cast<bfloat16_t>(a0);
+        if (nt > 1u) out[o + 1] = static_cast<bfloat16_t>(a1);
+        if (nt > 2u) out[o + 2] = static_cast<bfloat16_t>(a2);
+        if (nt > 3u) out[o + 3] = static_cast<bfloat16_t>(a3);
     """
     return mx.fast.metal_kernel(name="index_head_sum", input_names=["s", "w"], output_names=["out"], source=src)
 

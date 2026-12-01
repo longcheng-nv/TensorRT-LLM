@@ -177,3 +177,26 @@ def test_model_indexer_fast_equals_original(tiny_root, compact):
         M.Attention.FAST_INDEXER = True
         a.index_topk, a.candidate_topk_blocks = saved_args
     assert calls and not bad, bad
+
+
+@pytest.mark.parametrize("budget", [1 << 27, 1 << 16, 777])
+def test_sliced_scoring_matches_original_blocks(budget):
+    """The fast path's row blocks scored in key slices ([rows, heads, slice] within INDEX_SCORE_BUDGET) equal the
+    original query blocks over all keys; small budgets force many slices, uneven last ones included."""
+    from deepinfer_mac.model.model import Attention, Shared
+
+    rng = np.random.default_rng(budget)
+    H, D, n, T = 32, 128, 70, 5003
+    q = ops.fp4_act_quant(mx.array(rng.standard_normal((n, H, D)).astype(np.float32))).astype(mx.bfloat16)
+    keys = ops.fp4_act_quant(mx.array(rng.standard_normal((T, D)).astype(np.float32))).astype(mx.bfloat16)
+    w = mx.array(rng.standard_normal((n, H)).astype(np.float32) * 0.05).astype(mx.bfloat16)
+    visible = mx.array(rng.integers(1, T + 1, size=n).astype(np.int32))
+    att = _attention(512, 2048, 8, is_candidate_source=False, uses_candidates=False)
+    saved = Attention.INDEX_SCORE_BUDGET
+    Attention.INDEX_SCORE_BUDGET = budget
+    try:
+        new = np.array(att._index_block_fast(q, w, visible, keys, T, Shared(), 0, n)[0])
+    finally:
+        Attention.INDEX_SCORE_BUDGET = saved
+    old = np.array(att._index_block(q, w, visible, keys, T, Shared(), 0, n)[0])
+    assert np.array_equal(new, old)

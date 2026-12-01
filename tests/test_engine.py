@@ -256,3 +256,27 @@ def test_boundary_snapshot_for_a_partial_repeat(setup):
         llm._state = st
         list(llm.stream(summary + [7, 8], sp))  # decode moves the restored state on before the next restore
     llm.reset()
+
+
+def test_feed_merges_a_short_tail_into_the_last_chunk(setup):
+    """A remainder of up to 1/8 chunk past a whole chunk rides with the last chunk (one forward for an agent step
+    slightly longer than a chunk); a longer remainder is a chunk of its own, still holding >= keep_tokens."""
+    _, llm = setup
+    saved = llm.bounded_replay, llm.keep_tokens, llm.prefill_chunk
+    llm.bounded_replay, llm.keep_tokens, llm.prefill_chunk = True, 8, 16
+    sizes = []
+    orig = llm.model.forward
+
+    def rec(st, toks, **kw):
+        sizes.append(len(toks))
+        return orig(st, toks, **kw)
+
+    llm.model.forward = rec
+    try:
+        for n, want in ((18, [18]), (19, [11, 8]), (40, [16, 16, 8]), (50, [16, 16, 18])):
+            sizes.clear()
+            llm._feed(llm.model.new_state(), list(range(100, 100 + n)))
+            assert sizes == want, (n, sizes)
+    finally:
+        llm.model.forward = orig
+        llm.bounded_replay, llm.keep_tokens, llm.prefill_chunk = saved

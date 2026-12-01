@@ -127,7 +127,19 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
   - 通过服务端接着这段会话走一步（新增 8.2K token）：读入 110 秒，之前同样位置约 154–165 秒；
   - 生成 8.3 tok/s，之前 7.1。
 
-  上面的冷读入公式和下面的多轮表都是改动之前测的。
+  同一天又做了三项（同样不改结果）：
+  - **8K 读入块：** 读入块从 4K 改成 8K（`DEEPINFER_PREFILL_CHUNK`），每次读进来的专家摊到两倍的行上。末尾不超过 1/8 块的剩余并进最后一块，agent 一步新增 8.2K token 只读一次，不再单独读一个 140 token 的小块。
+  - **长窗口限制专家缓存：** 窗口超过 256K 时，`dsv41` 启动服务会把专家缓存限制在 10 GB（`DSV41_LONG_CACHE_GB`）。服务已在运行、缓存更大时，会提示 `dsv41 restart --cache-gb 10`。
+  - **indexer 重排：** 每次 64 行、按 key 分片打分，按头求和的 kernel 每个线程处理 4 个 key。
+
+  实测：
+  - **100 万上下文、新增 8K token：** 默认配置（16 GB、4K 块）107.8 秒，16 GB 加 8K 块 99.4 秒，10 GB 加 8K 块 90.0 秒（峰值内存 38.4 → 31.8 GB）。
+  - **通过服务端接着 99 万 token 的会话走一步（长窗口配置）：**
+    - 读入 8.2K token 95.5 秒，之前 110 秒，最早 154–165 秒；
+    - 生成 7.4 tok/s，16 GB 时是 8.3。缓存小了，生成慢约 10%，但整步仍更快，内存也宽裕。
+  - **短上下文（16K 提示，16 GB）：** 8K 块约 162 tok/s，4K 块约 151 tok/s；读盘 442 → 250 GB，MLX 峰值多 3.4 GB。
+
+  上面的冷读入公式和下面的多轮表都是这些改动之前测的。
 
   质量检查（`mac-deploy-tests/long_context_check.py --dirs …,../DeepInfer`，2026-11-30，fast，专家缓存 16 GB，1M 那次是 10 GB）：在真实源码组成的长提示里不同深度埋入事实，再问模型。
 
@@ -164,6 +176,8 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
   打开大窗口的方法：
   - 终端：`dsv41 --context 1048576`，或 `DSV41_CONTEXT=1048576 dsv41`；
   - Web：`DSV41_CONTEXT=1048576 dsv41 web`。
+
+  窗口超过 256K 时，由 `dsv41` 启动的服务专家缓存最多 10 GB。如果服务已经以更大的缓存在运行，会提示用 `dsv41 restart --cache-gb 10` 切换。
 
   已验证到 1M（一次性长提示、多轮增长两种方式）。默认是 256K（2026-12-01 起）：
   - 多轮检查里每步新增 8K token，125K 以下约 96 秒，125K–250K 约 105 秒，只慢约 10%；压缩次数不到 128K 窗口的一半。

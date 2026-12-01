@@ -266,7 +266,7 @@ class LLM:
         expert_cache_gb: float | None = None,
         keep_tokens: int | None = None,
         bounded_replay: bool | None = None,
-        prefill_chunk: int = 4096,
+        prefill_chunk: int | None = None,
         speculative: bool | None = None,
         draft_len: int | None = None,
         moe_topk: int | None = None,
@@ -290,7 +290,10 @@ class LLM:
         self.keep_tokens = keep_tokens or int(os.environ.get("DEEPINFER_YOCO_PREFILL_KEEP_TOKENS", "140"))
         # DeepInfer: the retained suffix must cover the SWA window plus the maximum backtracking length
         assert self.keep_tokens >= args.window_size + 6, "keep_tokens must cover the SWA window + backtracking"
-        self.prefill_chunk = max(prefill_chunk, self.keep_tokens)
+        # 8K chunks (DEEPINFER_PREFILL_CHUNK): each chunk reads most experts of the layers it runs, so twice the rows per
+        # read; 2026-12-01 at 1M context, 8K new tokens: 4-7% faster than two 4K chunks (+3-4 GB peak)
+        chunk = prefill_chunk or int(os.environ.get("DEEPINFER_PREFILL_CHUNK", "8192"))
+        self.prefill_chunk = max(chunk, self.keep_tokens)
         spec = os.environ.get("DEEPINFER_ENABLE_MTP_VARLEN", "0") == "1" if speculative is None else speculative
         self.draft_len = draft_len or int(os.environ.get("DEEPINFER_USE_NEXTN_DECODE", str(args.dspark_block_size)))
         self.dspark = None
@@ -472,7 +475,9 @@ class LLM:
         decoder over them (bounded replay), so the state ends valid for any continuation; earlier chunks
         skip the decoder."""
         chunks, i = [], 0
-        while len(body) - i > self.prefill_chunk:
+        # a remainder of up to 1/8 chunk rides with the last chunk instead of being a chunk of its own: an agent step of
+        # 8.2K tokens is one forward, not 8K + 140 (a short chunk still reads most experts of its layers)
+        while len(body) - i > self.prefill_chunk + self.prefill_chunk // 8:
             cut = min(self.prefill_chunk, len(body) - i - self.keep_tokens)
             chunks.append(body[i : i + cut])
             i += cut
