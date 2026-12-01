@@ -267,6 +267,7 @@ footer.foot{border-top:1px solid var(--rule);padding-top:14px;color:var(--fg-3);
         <tr><td class="num">12-01</td><td>indexer 精确加速：top-k 改成基数选择 kernel，候选块只给要用的行算，第 24–36 层只对候选打分</td><td>1M 时一个 4K 块 79 → 55 s，生成 7.1 → 8.3 tok/s；选出的位置与原实现逐位相同</td></tr>
         <tr><td class="num">12-01</td><td>8K 读入块、末尾小块并入、窗口超过 256K 时专家缓存 10 GB</td><td>1M 时读入新增 8K 108 → 90 s</td></tr>
         <tr><td class="num">12-01</td><td>长会话每涨 6.5 万 token 自动存盘；存盘改为先写新的、再删旧的</td><td>崩溃后最多重读这一段（1M 时约 11 分钟）</td></tr>
+        <tr><td class="num">12-01</td><td>prefill 注意力：窗口和压缩 key 按下标直接读进矩阵乘 kernel，不再先 gather 再转 fp32</td><td>注意力 −14%（每 8K 约省 5 秒），结果逐位相同</td></tr>
       </tbody>
     </table>
   </div>
@@ -529,11 +530,11 @@ dsv41 test [--quick]     # 验收测试</pre>
       </ul>
     </div>
     <div class="card">
-      <h3>正在做的</h3>
+      <h3>傍晚的进展</h3>
       <ul>
-        <li>prefill 稀疏注意力 kernel：注意力每 8K 约 17 s，目标减半；</li>
-        <li>打分和按头求和合成一个 kernel（打分已到 GPU 峰值的 95%，收益有限）；</li>
-        <li>读入后第一个输出 token 的冷缓存（每个请求 0.5–0.7 s）。</li>
+        <li>prefill 注意力改成按下标直接读 key 的矩阵乘 kernel：结果逐位相同，注意力 −14%（每 8K 约省 5 秒）；</li>
+        <li>indexer 打分和按头求和合成一个 kernel：原型结果逐位相同，但比现在慢 89%，不采用；</li>
+        <li>还没做：读入后第一个输出 token 的冷缓存（每个请求 0.5–0.7 s）。</li>
       </ul>
     </div>
   </div>
