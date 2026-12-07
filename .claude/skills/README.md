@@ -158,6 +158,14 @@ fresh host login / container restart / reboot, before launching benchmarks.
 
 ## 6 · Paper & writing tooling
 
+### [`isc-paper-writing`](isc-paper-writing/SKILL.md)
+
+Frame an HPC research question, organize a manuscript around its technical
+contribution, and match each result to the comparison that supports it.
+The [annotated readings](isc-paper-writing/references/award-papers.md) cover
+all seven ISC Hans Meuer Award papers from 2020–2025. In Claude Code, try
+`/isc-paper-writing Review the problem statement and the evidence for the strongest claim in my ISC draft.`
+
 ### `de-ai-flavor-paper`
 Detects and removes **LLM-flavored prose** from systems/architecture paper
 manuscripts (LaTeX/Markdown) by comparing against quantitative style
