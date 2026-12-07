@@ -166,6 +166,14 @@ The [annotated readings](isc-paper-writing/references/award-papers.md) cover
 all seven ISC Hans Meuer Award papers from 2020–2025. In Claude Code, try
 `/isc-paper-writing Review the problem statement and the evidence for the strongest claim in my ISC draft.`
 
+### [`isc-paper-proofreader`](isc-paper-proofreader/SKILL.md)
+
+Review an English ISC draft for clarity and check whether each performance
+claim names the baseline, workload and measurement that support it.
+The skill includes a style guide, readings from ten Hans Meuer Award papers
+and a Python prose scanner. In Claude Code, try
+`/isc-paper-proofreader Check whether the abstract distinguishes measured results from estimates and preserves the scope of the experiments.`
+
 ### `de-ai-flavor-paper`
 Detects and removes **LLM-flavored prose** from systems/architecture paper
 manuscripts (LaTeX/Markdown) by comparing against quantitative style
