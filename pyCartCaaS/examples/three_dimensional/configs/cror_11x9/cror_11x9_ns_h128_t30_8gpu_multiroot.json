@@ -1,0 +1,248 @@
+{
+ "schema": "pycartcaas.core3d.case.v1",
+ "case": "cror_ns",
+ "preset": "cror_11x9_ns_h128_t30_8gpu_multiroot",
+ "purpose": "CROR h=1/128 with one IB root per row (concurrent influence solves).",
+ "config": {
+  "nx": 860,
+  "ny": 860,
+  "nz": 939,
+  "length_x": 14.898418036642637,
+  "length_y": 14.898418036642637,
+  "length_z": 14.555828626610545,
+  "origin": [
+   -7.449209018321318,
+   -7.449209018321318,
+   -6.875570563305272
+  ],
+  "gamma": 1.4,
+  "mach": 0.0,
+  "freestream_velocity": [
+   0.0,
+   0.0,
+   0.12
+  ],
+  "ns_flag": 1,
+  "reynolds": 5000.0,
+  "reference_velocity": 0.24,
+  "reference_length": 0.2,
+  "prandtl": 0.7,
+  "viscosity_law": "sutherland",
+  "viscous_scheme": "energy_stable",
+  "temperature_ref": 288.0,
+  "sutherland_temperature": 124.0,
+  "cfl": 0.6,
+  "dt_max": null,
+  "periodic_axes": [],
+  "boundary_condition": "nonlinear_pml",
+  "pml_cells": 40,
+  "pml_sigma_max": 20.0,
+  "pml_exponent": 4.0,
+  "pml_formulation": "euler",
+  "sponge_cells": 28,
+  "sponge_strength": 20.0,
+  "filter_sigma": 0.01,
+  "dc_filter_enabled": true,
+  "dc_filter_threshold": 1e-05,
+  "dc_filter_scale": 1.0,
+  "backend": "torch",
+  "device": "cuda:0",
+  "compile_rhs": true,
+  "low_memory_rk": true,
+  "overlap_halo": false,
+  "streamed_energy_rhs": true,
+  "persistent_rk_buffers": true,
+  "compact_pml_aux": true,
+  "fused_energy_kernels": true,
+  "energy_kernel_backend": "cute_dsl",
+  "dc_filter_backend": "cute_dsl",
+  "filter_backend": "cute_dsl",
+  "total_steps": 100,
+  "mesh": "{\"h\":0.0078125,\"kind\":\"thesis_quartic\",\"q0\":1.008,\"x\":{\"block\":[-1.6,1.6],\"physical\":[-4.908738521234052,4.908738521234052]},\"y\":{\"block\":[-1.6,1.6],\"physical\":[-4.908738521234052,4.908738521234052]},\"z\":{\"block\":[-1.6,2.4],\"physical\":[-4.508738521234052,5.308738521234052]}}"
+ },
+ "bodies": [
+  {
+   "name": "front_row",
+   "geometry": "../../geometry/cror_open_rotor/front_row.json",
+   "omega": [
+    0.0,
+    0.0,
+    0.24
+   ],
+   "rotation_center": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "transform": {
+    "scale": 3.241609199,
+    "rotation": [
+     [
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0
+     ],
+     [
+      1.0,
+      0.0,
+      0.0
+     ]
+    ],
+    "translation": [
+     0.0,
+     0.0,
+     0.216896322
+    ]
+   }
+  },
+  {
+   "name": "rear_row",
+   "geometry": "../../geometry/cror_open_rotor/rear_row.json",
+   "omega": [
+    0.0,
+    0.0,
+    -0.24
+   ],
+   "rotation_center": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "transform": {
+    "scale": 3.241609199,
+    "rotation": [
+     [
+      0.0,
+      1.0,
+      0.0
+     ],
+     [
+      0.0,
+      0.0,
+      1.0
+     ],
+     [
+      1.0,
+      0.0,
+      0.0
+     ]
+    ],
+    "translation": [
+     0.0,
+     0.0,
+     0.216896322
+    ]
+   }
+  }
+ ],
+ "surface_edge": 0.008984375,
+ "end_time": 30.0,
+ "probe_points": [
+  [
+   -1.6,
+   0.0,
+   0.2
+  ],
+  [
+   1.6,
+   0.0,
+   0.2
+  ],
+  [
+   0.0,
+   1.6,
+   0.2
+  ],
+  [
+   0.0,
+   0.0,
+   1.6
+  ],
+  [
+   0.0,
+   0.0,
+   -1.6
+  ],
+  [
+   -3.5,
+   0.0,
+   0.2
+  ],
+  [
+   3.5,
+   0.0,
+   0.2
+  ],
+  [
+   0.0,
+   3.5,
+   0.2
+  ],
+  [
+   0.0,
+   0.0,
+   4.5
+  ],
+  [
+   0.0,
+   0.0,
+   -3.5
+  ]
+ ],
+ "sample_every": 10,
+ "ib_density_mode": "exact",
+ "ib_distribution_flag": 3,
+ "ib_linear_solver": "root_gpu",
+ "ib_tolerance": 1e-09,
+ "ib_root_gpu_dense_limit": 2048,
+ "ib_root_gpu_block_size": 256,
+ "ib_root_gpu_graph_batch_size": 8,
+ "ib_root_gpu_coalesced_blocks": true,
+ "ib_geometry_prefetch": true,
+ "ib_gpu_projection": true,
+ "ib_root": "per_body",
+ "ib_dc_overlap": true,
+ "seed_wake": false,
+ "animation_interval": 0.5,
+ "checkpoint_interval": 10.0,
+ "capture_mode": "long3d",
+ "visualization_max_axis": 640,
+ "vortex_bounds": [
+  [
+   -1.4,
+   1.4
+  ],
+  [
+   -1.4,
+   1.4
+  ],
+  [
+   -1.2,
+   2.0
+  ]
+ ],
+ "vortex_isovalue": 0.028444444444444446,
+ "vortex_max_axis": 192,
+ "geometry_notes": {
+  "rows": "front 11 blades (+omega about +z, upstream), rear 9 blades (-omega, downstream); zero-thickness mean camber surfaces",
+  "source": "Zenodo 10.5281/zenodo.15189973 CROR.stl (CC BY 4.0), see the README beside front_row.json",
+  "placement": "x' = R (s x) + t, front-row tip radius 1",
+  "advance_ratio_J": 1.5707963267948966,
+  "rotation_period": 26.179938779914945
+ },
+ "z_slab_planes": [
+  125,
+  125,
+  124,
+  55,
+  86,
+  142,
+  141,
+  141
+ ]
+}

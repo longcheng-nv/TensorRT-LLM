@@ -4,6 +4,10 @@
 # contraction), so the results are bit-identical to Python's math.pow / math.asin / math.cos.
 set -euo pipefail
 cd "$(dirname "$0")"
-"${CC:-gcc}" -O2 -fPIC -shared -fno-builtin -fno-fast-math -ffp-contract=off -o libpcc_libm.so pcc_libm.c -lm
+artifact=$(mktemp ./libpcc_libm-XXXXXXXX.so)
+trap 'rm -f "$artifact"' EXIT
+"${CC:-gcc}" -O2 -fPIC -shared -fno-builtin -fno-fast-math -ffp-contract=off -o "$artifact" pcc_libm.c -lm
+chmod 755 "$artifact"
+mv -f "$artifact" libpcc_libm.so
 echo "built $(pwd)/libpcc_libm.so"
 echo "enable with: export PCC_LIBM_HELPER=$(pwd)/libpcc_libm.so"

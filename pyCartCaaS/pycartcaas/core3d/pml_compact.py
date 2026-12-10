@@ -4,8 +4,8 @@ The auxiliary a_j of direction j is identically zero outside its own absorbing
 layer (sigma_j>0 exactly on the outer ``absorbing_cells`` cells of each
 non-periodic face, see :mod:`pml`).  The dense layout stores all three
 directions over the whole owned slab, i.e. 15 FP64 scalars per cell, although
-each layer covers only part of the cells (a z-slab rank meets the z-layer on
-none, some or all of its cells).
+the production rotor case has the x-layer on 31% and the y-layer on 42% of
+the cells and a z-slab rank meets the z-layer on 0-100% of its cells.
 
 Here a_j is stored only on axis-aligned boxes: slabs along axis j covering the
 layer cells [lo, hi) in OWNED array coordinates (x/y: global index; z: owned
@@ -58,15 +58,15 @@ def layer_intervals(config, direction, *, owned_start=0, owned_stop=None):
     return merged
 
 
-def plan_boxes(config, owned_shape, *, z_start=0):
+def plan_boxes(config, owned_shape, *, z_start=0, starts_xyz=None):
     """Box tuple for each direction for an owned (5, nzl, ny, nx) slab."""
     _, nzl, ny, nx = owned_shape
     boxes, offset = [], 0
+    starts = starts_xyz or (0, 0, z_start)
     for direction in range(3):
-        if direction == 2:
-            intervals = layer_intervals(config, 2, owned_start=z_start, owned_stop=z_start + nzl)
-        else:
-            intervals = layer_intervals(config, direction)
+        start = starts[direction]
+        intervals = layer_intervals(config, direction, owned_start=start,
+                                    owned_stop=start+(nx,ny,nzl)[direction])
         row = []
         for lo, hi in intervals:
             length = hi - lo
@@ -278,7 +278,7 @@ def aux_isfinite_all(aux, finite=None):
 
     ``finite`` (e.g. a compiled ``lambda d: d.isfinite().all()``) evaluates the same predicate in
     one pass over the storage; the eager form runs isfinite's eq/abs/ne/mul chain and a reduction
-    as five full passes over the storage."""
+    as five full passes, which on an edge slab's 1.8 GB compact buffer costs ~5 ms per stage."""
     data = aux.data if is_compact(aux) else aux
     if finite is not None and data.numel():
         return finite(data)

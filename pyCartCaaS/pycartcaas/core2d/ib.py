@@ -180,6 +180,11 @@ def _libm_helper():
             lib.pcc_pow_scalar_exponent.argtypes = [pointer, ctypes.c_double, pointer, ctypes.c_size_t]
             lib.pcc_asin.argtypes = [pointer, pointer, ctypes.c_size_t]
             lib.pcc_cos.argtypes = [pointer, pointer, ctypes.c_size_t]
+            if hasattr(lib, "pcc_delta3_axis"):
+                lib.index_pointer = ctypes.POINTER(ctypes.c_int64)
+                lib.pcc_delta3_axis.argtypes = [pointer, ctypes.c_size_t, ctypes.c_int, pointer, ctypes.c_size_t,
+                                                ctypes.c_double, ctypes.c_int, lib.index_pointer, pointer]
+                lib.pcc_delta3_axis.restype = ctypes.c_int
             lib.pointer = pointer
         _LIBM_HELPER.append(lib)
     return _LIBM_HELPER[0]

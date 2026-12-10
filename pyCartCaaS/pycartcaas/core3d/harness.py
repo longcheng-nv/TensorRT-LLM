@@ -120,7 +120,11 @@ def _validate_setup(cfg, mesh, spec):
     # The full compact delta support must stay outside both the frozen rim
     # and the absorbing layer for every rotor angle, including off-axis chord.
     p = mesh.vertices
-    if np.linalg.norm(spec.get('omega', [0.,0.,0.])):
+    from .bodies import mesh_bodies, swept_bounds
+    if mesh_bodies(mesh):
+        # Several rigid bodies: the union of every body's swept envelope.
+        lo, hi = swept_bounds(mesh)
+    elif np.linalg.norm(spec.get('omega', [0.,0.,0.])):
         axis = np.asarray(spec['omega'], float)
         axis /= np.linalg.norm(axis)
         center = np.asarray(spec.get('rotation_center',mesh.metadata.get('center',[0.,0.,0.])),float)
@@ -140,6 +144,12 @@ def _validate_setup(cfg, mesh, spec):
         # mesh.ib_reference_axes for all rotor angles); probes inside the physical faces.
         inner_lo = np.array([a.faces[a.block[0]] for a in stretched])+2.5*h
         inner_hi = np.array([a.faces[a.block[1]] for a in stretched])-2.5*h
+    from .mesh import is_wall_mesh
+    if is_wall_mesh(cfg.mesh):
+        from .ib import _SUPPORT
+        reach=_SUPPORT[int(spec.get("ib_distribution_flag",105))]
+        inner_lo=np.array([a.faces[a.physical[0]]+reach*a.info["ib_spacing"] if a.name not in cfg.periodic_axes else -np.inf for a in stretched])
+        inner_hi=np.array([a.faces[a.physical[1]]-reach*a.info["ib_spacing"] if a.name not in cfg.periodic_axes else np.inf for a in stretched])
     if np.any(lo <= inner_lo) or np.any(hi >= inner_hi):
         raise ValueError(f"Surface/delta support intersects absorbing layer or boundary: body bounds {lo,hi}, admissible {inner_lo,inner_hi}")
     probes = np.asarray(spec['probe_points'], float)
@@ -151,7 +161,8 @@ def _validate_setup(cfg, mesh, spec):
     if probes.ndim != 2 or probes.shape[1] != 3 or np.any(probes < probe_lo) or np.any(probes > probe_hi):
         raise ValueError("Pressure probes must lie inside the undamped flow domain")
     from scipy.spatial import cKDTree
-    nearest=cKDTree(mesh.vertices).query(mesh.vertices,k=2)[0][:,1]
+    markers=getattr(mesh,'wall_points',mesh.vertices)
+    nearest=cKDTree(markers).query(markers,k=2)[0][:,1]
     quality=mesh.quality_report()
     from .pml import pml_metadata
     return {"delta_support_clear_of_sponge": True, "probes_clear_of_sponge": True,
@@ -203,7 +214,7 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
         old_spec = json.loads(case_path.read_text())
         p = case_path.parent/'provenance.json'
         if p.is_file(): old_provenance = json.loads(p.read_text())
-        for key, default in (('geometry',None),('omega',[0.,0.,0.]),('rotation_center',None),('ib_distribution_flag',105),('ib_density_mode','momentum')):
+        for key, default in (('geometry',None),('omega',[0.,0.,0.]),('rotation_center',None),('ib_distribution_flag',105),('ib_density_mode','momentum'),('bodies',None)):
             if old_spec.get(key,default) != spec.get(key,default):
                 raise ValueError(f'Restart {key} differs from original case')
     write_json(out/'case.json', spec)
@@ -211,17 +222,22 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
     started = time.perf_counter()
     try:
         cfgdict = dict(spec['config'])
-        for k in ('origin','periodic_axes','freestream_velocity'):
+        for k in ('origin','periodic_axes','freestream_velocity','body_force','body_force_bounds','viscous_bounds'):
             if cfgdict.get(k) is not None: cfgdict[k] = tuple(cfgdict[k])
         cfg = CaseConfig3D.from_dict(cfgdict)
-        geom = spec['geometry']
-        mesh = load_geometry(geom, spec['surface_edge']) if isinstance(geom,str) else generate_surface(geom, spec['surface_edge'])
+        from .bodies import build_case_mesh, has_bodies, ib_motion_kwargs, mesh_bodies, write_bodies_json
+        multi_body = has_bodies(spec)
+        geom = spec.get('geometry')
+        mesh = build_case_mesh(spec)
+        if cfg.wall_refinement is not None:
+            from .mesh import case_wall_config
+            cfg=case_wall_config(cfg,mesh,spec)
         surface_digest = hashlib.sha256(mesh.vertices.tobytes()+mesh.faces.tobytes()).hexdigest()
         if restart:
             if old_provenance and old_provenance.get('surface_sha256'):
                 if old_provenance['surface_sha256'] != surface_digest:
                     raise ValueError('Restart surface mesh differs from the original surface')
-            elif isinstance(geom,str):
+            elif isinstance(geom,str) or multi_body:
                 raise ValueError('Imported-surface restart lacks a saved surface digest; use a checkpoint produced by this harness version')
             elif old_spec.get('surface_edge') != spec.get('surface_edge'):
                 raise ValueError('Restart surface spacing differs from original case')
@@ -232,16 +248,16 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
         write_json(out/'mesh_quality.json', mesh.quality_report())
         save_mesh(mesh, out/'surface.obj')
         save_mesh(mesh, out/'surface.stl')
+        if multi_body: write_bodies_json(out/'bodies.json', mesh)
         if make_plots: plot_mesh(mesh,out/'surface.png')
         solver = Solver3D.initialize(cfg)
         s = solver.state
-        from .mesh import ib_reference_axes
+        from .mesh import ib_reference_axes,wall_ib_spacing
         ib_axes = ib_reference_axes(cfg, (s.x,s.y,s.z), mesh.vertices, omega=spec.get('omega',(0.,0.,0.)),
                 rotation_center=spec.get('rotation_center') or mesh.metadata.get('center',(0.,0.,0.)),
-                distribution_flag=int(spec.get('ib_distribution_flag',105)))
-        solver.ib = ImmersedBoundary3D(mesh, axes=ib_axes, ns_flag=cfg.ns_flag,
-                omega=spec.get('omega',(0.,0.,0.)),
-                rotation_center=spec.get('rotation_center'),
+                distribution_flag=int(spec.get('ib_distribution_flag',105)), bodies=mesh_bodies(mesh))
+        solver.ib = ImmersedBoundary3D(mesh, axes=ib_axes, ns_flag=cfg.ns_flag,local_spacing=wall_ib_spacing(cfg),
+                **ib_motion_kwargs(spec, mesh, with_translation=False),
                 distribution_flag=int(spec.get('ib_distribution_flag',105)),
                 tolerance=float(spec.get('ib_tolerance',1e-9)),
                 linear_solver=spec.get('ib_linear_solver','direct'),
@@ -275,6 +291,8 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
             raise ValueError('filter_reference_dt must be positive and finite')
         probe_points = np.asarray(spec['probe_points'],float)
         rows, pressure = [], []
+        body_names = [e['name'] for e in mesh_bodies(mesh)] if multi_body else []
+        body_rows = []
         dt_prev = 0.
         n_start = s.iteration
         last_info = {}
@@ -292,12 +310,19 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
             residual = float(ibd.get('linear_relative_residual',0.))
             rows.append([s.iteration,s.time,dt_prev,*f,*torque,wall,residual,
                          float(diag['density_min']),float(diag['pressure_min'])])
+            if multi_body:
+                from .bodies import body_load_row
+                measured = {} if (not restart and s.iteration == n_start) else ibd
+                body_rows.append(body_load_row(s.iteration, s.time, measured, len(body_names)))
             pressure.append(np.asarray(solver.sample_pressure(probe_points,perturbation=False),float).reshape(-1))
         sample()
         def save_history():
             hist = np.asarray(rows)
             np.savetxt(out/'history.csv',hist,delimiter=',',comments='',
                        header='step,time,dt,fx_body,fy_body,fz_body,tx_body,ty_body,tz_body,wall_error_max,linear_relative_residual,rho_min,p_min')
+            if multi_body:
+                from .bodies import body_load_header
+                np.savetxt(out/'body_loads.csv',np.asarray(body_rows),delimiter=',',comments='',header=body_load_header(body_names))
             np.savez_compressed(out/'probes.npz',time=hist[:,1],pressure=np.asarray(pressure),
                                 points=probe_points,pressure_inf=1/cfg.gamma)
         checkpoint_every = int(spec.get('checkpoint_every',2000))
@@ -333,13 +358,23 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
         if force_spectrum.get('status') == 'computed':
             force_spectrum['meaning'] = 'body force spectrum; not an acoustic PSD'
         write_json(out/'force_spectrum.json', force_spectrum)
-        omega = float(np.linalg.norm(spec.get('omega',(0.,0.,0.))))
-        blades = int(mesh.metadata.get('blades',spec.get('blades',3)))
         duration = float(hist[-1,1]-hist[0,1])
-        bpf = blades*omega/(2*np.pi)
-        if bpf and len(hist)>1:
-            tones=harmonic_fit(hist[:,1],probes,bpf)
-            write_json(out/'rotor_harmonics.json',tones)
+        if multi_body:
+            from .bodies import rotor_rows
+            body_rows_info = rotor_rows(mesh)
+            omega = max((r['omega_norm'] for r in body_rows_info), default=0.)
+            bpfs = [r['blade_passing_frequency'] for r in body_rows_info if r['blade_passing_frequency']]
+            bpf = max(bpfs) if bpfs else 0.
+            if bpfs and len(hist)>1:
+                write_json(out/'rotor_harmonics.json',{r['name']:harmonic_fit(hist[:,1],probes,r['blade_passing_frequency'])
+                                                        for r in body_rows_info if r['blade_passing_frequency']})
+        else:
+            omega = float(np.linalg.norm(spec.get('omega',(0.,0.,0.))))
+            blades = int(mesh.metadata.get('blades',spec.get('blades',3)))
+            bpf = blades*omega/(2*np.pi)
+            if bpf and len(hist)>1:
+                tones=harmonic_fit(hist[:,1],probes,bpf)
+                write_json(out/'rotor_harmonics.json',tones)
         physical = {"convective_time": duration*cfg.viscosity_velocity/cfg.reference_length,
                     "rotations": duration*omega/(2*np.pi), "blade_passing_frequency": bpf,
                     "sampled_bpf_cycles": spectrum.get('window_duration',0.)*bpf,
@@ -373,6 +408,18 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
             physical['reference_frontal_area']=reference_area
             physical['mean_force_coefficients']=(late.mean(axis=0)/norm).tolist()
             physical['rms_force_coefficients']=(late.std(axis=0)/norm).tolist()
+        elif multi_body:
+            loads = np.asarray(body_rows)[len(body_rows)//2:, 2:].reshape(-1, len(body_names), 6)
+            for info, entry, k in zip(body_rows_info, mesh_bodies(mesh), range(len(body_names))):
+                info['rotations'] = duration*info['omega_norm']/(2*np.pi)
+                info['late_mean_force_on_body'] = loads[:, k, 0:3].mean(axis=0).tolist()
+                info['late_mean_torque_on_body'] = loads[:, k, 3:6].mean(axis=0).tolist()
+                if info['omega_norm'] and info['tip_radius']:
+                    n = info['omega_norm']/(2*np.pi)
+                    axis = np.asarray(entry['omega'], float)/info['omega_norm']
+                    info['thrust_coefficient_CT'] = float(loads[:, k, 0:3].mean(axis=0)@axis/(n*n*(2*info['tip_radius'])**4))
+            physical['bodies'] = body_rows_info
+            physical['CT_definition']='per body: F_body_dot_axis/(rho_inf*n^2*D^4), n=|omega|/(2*pi), D=2*swept tip radius'
         else:
             radius = geom.get('radius',geom.get('tip_radius',1.)) if isinstance(geom,dict) else spec.get('rotor_radius',1.)
             n = omega/(2*np.pi)
@@ -405,7 +452,8 @@ def run_case(spec, output, *, max_steps=None, restart=None, make_plots=True):
                 "physical_validation":"not_established_by_single_run",
                 "checks":checks,
                 "artifacts":["surface.obj","surface.stl","mesh_quality.json","history.csv",
-                             "probes.npz","spectrum.json","force_spectrum.json","flow.npz","checkpoint.npz"]}
+                             "probes.npz","spectrum.json","force_spectrum.json","flow.npz","checkpoint.npz"]
+                            +(["bodies.json","body_loads.csv"] if multi_body else [])}
         write_json(out/'report.json',report)
         if make_plots: plot_run(out, mesh=mesh)
         return report
@@ -435,7 +483,7 @@ def plot_run(output, mesh=None):
     iz=int(np.argmin(abs(z)))
     # Full 3D curl, followed by a z slice.
     vx,vy,vz=v
-    dx,dy,dz=np.diff(x).mean(),np.diff(y).mean(),np.diff(z).mean()
+    dx,dy,dz=(float(np.diff(a).mean()) if np.allclose(np.diff(a),np.diff(a)[0],rtol=1e-12,atol=1e-14) else a for a in (x,y,z))
     wx=np.gradient(vz,dy,axis=1)-np.gradient(vy,dz,axis=0)
     wy=np.gradient(vx,dz,axis=0)-np.gradient(vz,dx,axis=2)
     wz=np.gradient(vy,dx,axis=2)-np.gradient(vx,dy,axis=1)
@@ -500,9 +548,9 @@ def main(argv=None):
     reports=[]
     for case in CASES if args.command=='suite' else (args.case,):
         spec=json.loads(args.config.read_text()) if args.config else case_spec(case,args.preset,dx=args.dx,backend=args.backend,device=args.device)
-        if args.config and isinstance(spec.get('geometry'),str):
-            p=Path(spec['geometry'])
-            if not p.is_absolute(): spec['geometry']=str((args.config.parent/p).resolve())
+        if args.config:
+            from .bodies import resolve_case_paths
+            resolve_case_paths(spec,args.config)
         if args.end_time is not None: spec['end_time']=args.end_time
         if args.command=='config':
             args.output.parent.mkdir(parents=True,exist_ok=True)

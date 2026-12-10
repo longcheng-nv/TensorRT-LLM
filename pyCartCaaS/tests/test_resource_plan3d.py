@@ -26,6 +26,19 @@ def case():
 
 
 class ResourcePlanningTests(unittest.TestCase):
+    def test_refining_new_oblique_channel_preserves_pml_and_strip_traffic(self):
+        spec=case()
+        cfg=spec['config']
+        cfg.pop('sponge_cells',None)
+        cfg.pop('sponge_strength',None)
+        cfg.update(periodic_axes=['y','z'],freestream_velocity=[.3,.1,-.2])
+        refined=refine_case(spec,2)['config']
+        self.assertEqual(refined['boundary_condition'],'nonlinear_pml')
+        self.assertEqual(refined['pml_cells'],12)
+        plan=plan_resources(spec,2)
+        self.assertTrue(plan['pml_auxiliary_halo_exchange'])
+        self.assertEqual(plan['per_rank'][0]['pml_auxiliary_send_bytes_per_rhs'],2*2*6*6*cfg['ny']*5*8)
+
     def test_pml_auxiliary_memory_is_owned_and_does_not_add_halo_traffic(self):
         legacy=case();pml=deepcopy(legacy)
         pml['config'].update(boundary_condition='nonlinear_pml',pml_cells=7)

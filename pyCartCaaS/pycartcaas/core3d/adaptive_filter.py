@@ -123,8 +123,45 @@ def adaptive_filter_axis(q,gamma,axis,periodic,threshold=1e-5,scale=1.,
         length=q.shape[axis] if global_length is None else global_length
         mask=_index_mask(q,axis,3-index_offset,length-4-index_offset)
         flux=xp.where(mask,flux,flux*0.)
-    result=q-(flux-roll(flux,1,axis))
+    previous=roll(flux,1,axis)
+    if not periodic and index_offset==0 and global_length is not None and q.shape[axis]<global_length:
+        # A local patch touching the lower physical wall has no incoming flux at i=0.
+        # Its last padded face can lie strictly inside the global domain.
+        mask=_index_mask(q,axis,1,q.shape[axis])
+        previous=xp.where(mask,previous,0.)
+    result=q-(flux-previous)
     return (result,coefficient*scale) if return_coefficient else result
+
+
+def channel_filter_pass(operator, closure):
+    """Supply independent even ghost values for the two sides of each channel wall."""
+    axis = closure.axis
+    lower, upper = closure.lower, closure.upper
+    # The sensor at a face and its two adjacent fluxes need at most three ghost cells.
+    halo = 3
+    if closure.backend == "torch":
+        import torch
+        concatenate = torch.cat
+        flip = lambda q: q.flip((-1,))
+    else:
+        concatenate = np.concatenate
+        flip = lambda q: np.flip(q, axis=-1)
+
+    def filter_region(q):
+        extended = concatenate((flip(q[..., :halo]), q, flip(q[..., -halo:])), -1)
+        extended = extended.swapaxes(axis, -1)
+        return operator(extended).swapaxes(axis, -1)[..., halo:-halo]
+
+    def apply(q):
+        line = q.swapaxes(axis, -1)
+        inside = filter_region(line[..., lower:upper])
+        exterior = concatenate((line[..., upper:], line[..., :lower]), -1)
+        outside = filter_region(exterior)
+        split = line.shape[-1] - upper
+        result = concatenate((outside[..., split:], inside, outside[..., :split]), -1)
+        return result.swapaxes(axis, -1)
+
+    return apply
 
 
 def adaptive_filter_xyz(q,gamma,periodic_axes=(),threshold=1e-5,scale=1.,*,epsilon=1e-16):

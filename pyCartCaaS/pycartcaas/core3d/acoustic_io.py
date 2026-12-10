@@ -46,6 +46,10 @@ def plane_layout(axes,planes=None,maximum_axis=128):
 
 def capture_acoustic_frame(solver,directory,number,*,geometry,planes=None,maximum_axis=128):
     """Collective, FP64 nine-plane diagnostics; return root file or None."""
+    from .brick_halo import BrickLayout
+    if isinstance(solver.layout,BrickLayout):
+        from .brick_io import slab_view
+        solver=slab_view(solver,with_aux=False)
     error='';layout=solver.layout;axes=solver.global_axes
     try:
         if isinstance(number,bool) or not isinstance(number,int) or number<0:

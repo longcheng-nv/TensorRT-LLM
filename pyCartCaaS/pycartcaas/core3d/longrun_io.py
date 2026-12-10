@@ -104,6 +104,10 @@ class GridSampler:
 def capture_long_frame(solver,directory,number,*,geometry,maximum_axis=320,
                        vortex_maximum_axis=128,vortex_bounds=None):
     """Collective snapshot, bounded by display sizes rather than CFD volume."""
+    from .brick_halo import BrickLayout
+    if isinstance(solver.layout,BrickLayout):
+        from .brick_io import slab_view
+        solver=slab_view(solver,with_aux=False)
     import torch
     layout=solver.layout;axes=solver.global_axes
     error=''

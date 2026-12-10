@@ -81,6 +81,10 @@ def prepare_energy_fields(q,config,viscous_mask=None):
     if viscous_mask is not None:mu=mu*viscous_mask
     kappa=mu/((config.gamma-1)*config.prandtl)
     gradient=[[spatial_derivative(u[i],config,j,coefficients=D6) for j in range(3)] for i in range(3)]
+    if getattr(config,'les_model','none')!='none':
+        # Explicit LES: mu_eff = mu + mu_t (masked like mu), kappa_eff = mu_eff / ((gamma - 1) Pr).
+        from .sgs import effective_viscosity
+        mu,kappa=effective_viscosity(rho,mu,gradient,config,viscous_mask)
     divergence=sum(gradient[i][i] for i in range(3))
     euler_fluxes=[];viscous_fluxes=[]
     for j in range(3):
@@ -148,7 +152,32 @@ def energy_direction(euler_flux,viscous_flux,g,mu,config,direction):
         finish_energy_hyper(g,mu,config,direction))
 
 
+def config_viscous_mask(config,like):
+    """Boolean (nz, ny, nx) mask of config.viscous_bounds on the device of ``like`` (None without bounds)."""
+    bounds=getattr(config,'viscous_bounds',None)
+    if bounds is None:return None
+    import numpy as np
+    import torch
+    if getattr(config,'mesh',None) is not None:
+        from .mesh import physical_axes
+        axes=physical_axes(config)
+    else:
+        origin=config.origin or (-config.length_x/2,-config.length_y/2,-config.length_z/2)
+        axes=[o+(np.arange(n)+.5)*h for o,n,h in zip(origin,(config.nx,config.ny,config.nz),config.spacing)]
+    inside=[(np.asarray(a)>=bounds[2*i])&(np.asarray(a)<=bounds[2*i+1]) for i,a in enumerate(axes)]
+    box=inside[2][:,None,None]&inside[1][None,:,None]&inside[0][None,None,:]
+    return torch.as_tensor(box,device=getattr(like,'device',None))
+
+
+def _with_bounds(viscous_mask,config,like):
+    box=config_viscous_mask(config,like)
+    if box is None:return viscous_mask
+    if viscous_mask is None:return box
+    return viscous_mask&box if viscous_mask.dtype==box.dtype else viscous_mask*box
+
+
 def energy_rhs(q,config,viscous_mask=None):
+    viscous_mask=_with_bounds(viscous_mask,config,q)
     if getattr(config,'streamed_energy_rhs',False):
         from .energy_streaming import streamed_energy_rhs
         return streamed_energy_rhs(q,config,viscous_mask)
@@ -164,6 +193,8 @@ def make_compiled_energy_rhs(config,viscous_mask=None):
     """Compile materialized preparation/hyper/direction kernels with no fallback."""
     if config.ns_flag!=1 or config.viscous_scheme!="energy_stable":
         raise ValueError("The compiled energy-stable path requires its explicit NS scheme")
+    import torch
+    viscous_mask=_with_bounds(viscous_mask,config,torch.empty(0,device=config.device))
     if getattr(config,'streamed_energy_rhs',False):
         from .energy_streaming import make_compiled_streamed_energy_rhs
         return make_compiled_streamed_energy_rhs(config,viscous_mask)

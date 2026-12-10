@@ -120,11 +120,18 @@ def reconstruct_axis_divergence(frame,config):
     spacing=[config['length_'+a]/config['n'+a] for a in 'xyz']
     origin=config.get('origin')
     if origin is None:origin=[-.5*config['length_'+a] for a in 'xyz']
-    for j,(axis,a,h) in enumerate(zip(coordinates,'xyz',spacing)):
-        if len(axis)!=config['n'+a] or not np.allclose(np.diff(axis),h,rtol=0,atol=1e-12):
-            raise ValueError('3-D axis divergence requires complete native stride-one planes')
-        if not np.allclose(axis,origin[j]+(np.arange(len(axis))+.5)*h,rtol=0,atol=1e-12):
-            raise ValueError('Saved plane coordinates do not match the recorded native configuration')
+    if config.get("mesh"):
+        from .mesh import build_mesh
+        axes=build_mesh(config["mesh"],config.get("pml_cells"))
+        reference=[a.centers for a in axes]
+        spacing=[a.h*a.metric for a in axes]
+    else:
+        reference=[o+(np.arange(config["n"+name])+.5)*h for name,o,h in zip("xyz",origin,spacing)]
+    for axis,expected in zip(coordinates,reference):
+        if axis.shape!=expected.shape:
+            raise ValueError("3-D axis divergence requires complete native stride-one planes")
+        if not np.allclose(axis,expected,rtol=0,atol=1e-12):
+            raise ValueError("Saved plane coordinates do not match the recorded native configuration")
     fixed=np.array([float(frame['yz_x']),float(frame['xz_y']),float(frame['xy_z'])])
     index=[int(np.argmin(np.abs(axis-value))) for axis,value in zip(coordinates,fixed)]
     if any(abs(axis[i]-value)>1e-12 for axis,i,value in zip(coordinates,index,fixed)):
@@ -147,9 +154,11 @@ def reconstruct_axis_divergence(frame,config):
     if any(not np.allclose(a,b,rtol=0,atol=2e-13) for a,b in pressure_pairs):
         raise ValueError('Native pressure values disagree at saved plane intersections')
     def fixed_derivative(field,axis,at,h):
+        h=h[at] if np.ndim(h) else h
         return sum(weight*(np.take(field,at+d,axis=axis)-np.take(field,at-d,axis=axis))/h
             for d,weight in enumerate(DRP,1))
     def line_derivative(values,h):
+        h=h[3:-3] if np.ndim(h) else h
         result=np.full(values.shape,np.nan)
         result[3:-3]=sum(weight*(values[3+d:len(values)-3+d]-values[3-d:len(values)-3-d])/h
             for d,weight in enumerate(DRP,1))

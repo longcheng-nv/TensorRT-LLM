@@ -126,6 +126,10 @@ def _validate_chunk(chunk,part,cfg,member,direction=None):
 
 
 def save_checkpoint(solver, directory, *, maximum_chunk_bytes=64*1024**2):
+    from .brick_halo import BrickLayout
+    if isinstance(solver.layout,BrickLayout):
+        from .brick_io import slab_view
+        solver=slab_view(solver,with_aux=True)
     directory=Path(directory);layout=solver.layout
     rank,world=layout.rank,layout.world_size;iteration=solver.state.iteration
     q=solver.state.q;plane_bytes=5*q.shape[2]*q.shape[3]*q.element_size()
@@ -143,7 +147,7 @@ def save_checkpoint(solver, directory, *, maximum_chunk_bytes=64*1024**2):
     fields=[('q',None,lambda first,last:q[:,first:last])]
     if auxiliary is not None:
         # Dense chunks also for layer-compact storage (zeros outside the layer),
-        # so both storages share the on-disk v2 layout and its validation.
+        # so the on-disk v2 layout and its validation are unchanged.
         fields.extend(('pml_aux',direction,
                        lambda first,last,direction=direction:aux_direction_chunk(auxiliary,direction,first,last))
                       for direction in range(3))
@@ -183,6 +187,11 @@ def save_checkpoint(solver, directory, *, maximum_chunk_bytes=64*1024**2):
             if auxiliary is not None:
                 manifest.update(pml=pml,pml_auxiliary_layout=[3,5,cfg['nz'],cfg['ny'],cfg['nx']],
                     aux_parts=[part for group in gathered for part in group['aux_parts']])
+            cache=getattr(solver,'_les_dt_cache',None)
+            if cache is not None:manifest['les_dt_cache']=[int(cache[0]),float(cache[1])]
+            from .incident import PlaneWaveIncidence
+            if isinstance(getattr(solver,'incident',None), PlaneWaveIncidence):
+                manifest['incident_waves'] = solver.incident.wave_data()
             _write(directory/'manifest.json',manifest)
         except Exception as exc:error=f'{type(exc).__name__}: {exc}'
     _collective_error(solver,error,'checkpoint manifest write')
@@ -209,9 +218,9 @@ def _check_manifest(solver, manifest):
     if getattr(solver,'boundary_signature',None)!=manifest.get('boundary_signature'):
         raise ValueError('Distributed restart geometry, motion, boundary or IB definition differs')
     cfg=asdict(getattr(solver,'global_config',solver.config))
-    # A missing boundary name means sponge, not the constructor default
-    # (nonlinear_pml). The source JSON itself is left untouched.
-    saved=asdict(CaseConfig3D.from_dict(manifest['config']))
+    # A historical missing boundary name means sponge, never the changed new
+    # constructor default. The source JSON itself is left untouched.
+    saved=asdict(CaseConfig3D.from_dict(manifest['config'],legacy=True))
     for key in cfg:
         # These switches schedule the same operators. Checkpoints store only
         # physical q/Au, so their execution layout need not match on restart.
@@ -224,6 +233,10 @@ def _check_manifest(solver, manifest):
     if not math.isfinite(float(manifest['time'])) or not math.isfinite(float(manifest['last_dt'])) or float(manifest['last_dt'])<0:
         raise ValueError('Invalid checkpoint clock or dt')
     if type(manifest['iteration']) is not int or manifest['iteration']<0:raise ValueError('Invalid checkpoint iteration')
+    cache=manifest.get('les_dt_cache')
+    if cache is not None and (not isinstance(cache,list) or len(cache)!=2 or type(cache[0]) is not int or
+               not 0<=cache[0]<=manifest['iteration'] or not math.isfinite(float(cache[1])) or cache[1]<0):
+        raise ValueError('Invalid LES timestep cache')
     initial=np.asarray(manifest['initial_integrals'],dtype=np.float64)
     if initial.shape!=(5,) or not np.isfinite(initial).all():raise ValueError('Invalid initial conserved integrals')
     if not isinstance(manifest.get('last_ib',{}),dict):raise ValueError('Invalid checkpoint IB diagnostics')
@@ -272,10 +285,10 @@ def _read_part(manifest_path, part, cfg, *, member='q',direction=None,maximum_by
             raise ValueError('Checkpoint NPY exceeds its bounded state size')
         with archive.open(record) as stream:
             version=np.lib.format.read_magic(stream)
-            if version==(1,0):shape,column_major,dtype=np.lib.format.read_array_header_1_0(stream)
-            elif version==(2,0):shape,column_major,dtype=np.lib.format.read_array_header_2_0(stream)
+            if version==(1,0):shape,fortran,dtype=np.lib.format.read_array_header_1_0(stream)
+            elif version==(2,0):shape,fortran,dtype=np.lib.format.read_array_header_2_0(stream)
             else:raise ValueError('Unsupported checkpoint NPY version')
-        if shape!=expected or dtype!=np.float64 or column_major:
+        if shape!=expected or dtype!=np.float64 or fortran:
             raise ValueError('Checkpoint NPY header shape/dtype differs from owned field')
     with np.load(io.BytesIO(payload),allow_pickle=False) as data:chunk=data[member]
     _validate_chunk(chunk,part,cfg,member,direction)
@@ -283,6 +296,16 @@ def _read_part(manifest_path, part, cfg, *, member='q',direction=None,maximum_by
 
 
 def load_checkpoint(solver, location):
+    from .brick_halo import BrickLayout
+    if isinstance(solver.layout,BrickLayout):
+        from .brick_io import slab_view,import_slab
+        view=slab_view(solver,with_aux=True,read_into=True)
+        manifest=load_checkpoint(view,location)
+        import_slab(solver,view)
+        history=getattr(getattr(solver,'ib',None),'normal_guess_history',None)
+        if history is not None:
+            history.reset()
+        return manifest
     import torch
     import torch.distributed as dist
     location=Path(location);manifest_path=location/'manifest.json' if location.is_dir() else location
@@ -296,6 +319,9 @@ def load_checkpoint(solver, location):
     layout=solver.layout;local_parts=[]
     try:
         cfg=_check_manifest(solver,manifest)
+        from .incident import PlaneWaveIncidence
+        incident = (PlaneWaveIncidence.restore(solver,manifest['incident_waves'])
+                    if 'incident_waves' in manifest else None)
         fields=[('q',None,part) for part in manifest['parts']]
         fields.extend(('pml_aux',part['direction'],part) for part in manifest.get('aux_parts',[]))
         for member,direction,part in fields:
@@ -325,8 +351,11 @@ def load_checkpoint(solver, location):
     _collective_error(solver,error,'checkpoint load')
     solver._validate_coupled(solver.state.q,getattr(solver.state,'pml_aux',None))
     solver.state.time=float(manifest['time']);solver.state.iteration=int(manifest['iteration'])
+    solver._les_dt_cache=tuple(manifest['les_dt_cache']) if 'les_dt_cache' in manifest else None
     solver.last_dt=float(manifest['last_dt']);solver.last_ib=dict(manifest.get('last_ib',{}))
     solver.initial_integrals=np.asarray(manifest['initial_integrals'],float)
+    if incident is not None or getattr(solver,'incident',None) is not None:
+        solver.set_incident_field(incident)
     return manifest
 
 
@@ -436,6 +465,10 @@ def capture_frame(solver, directory, number, *, maximum_axis=192):
     its z derivatives use freshly exchanged neighboring slab planes, never
     finite differences of the downsampled visualization arrays.
     """
+    from .brick_halo import BrickLayout
+    if isinstance(solver.layout,BrickLayout):
+        from .brick_io import slab_view
+        solver=slab_view(solver,with_aux=False)
     error = ''
     if not isinstance(maximum_axis,int) or maximum_axis<8:
         error = 'Visualization maximum_axis must be an integer of at least eight'

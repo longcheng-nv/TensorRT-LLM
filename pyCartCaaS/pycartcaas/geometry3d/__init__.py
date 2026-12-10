@@ -787,9 +787,12 @@ def generate_surface(spec: dict, target_edge: float = 0.1) -> SurfaceMesh:
     if not isinstance(spec, dict):
         raise ValueError("geometry specification must be a dictionary")
     kind = str(spec.get("type", spec.get("kind", ""))).lower()
+    if kind == "camber_row":
+        from .camber import camber_row_surface
+        return camber_row_surface(spec, h)
     generators = {"sphere": _sphere, "car": _car, "simplified_car": _car, "rotor": _rotor}
     if kind not in generators:
-        raise ValueError(f"unsupported geometry type {kind!r}; choose sphere, car, rotor")
+        raise ValueError(f"unsupported geometry type {kind!r}; choose sphere, car, rotor, camber_row")
     return generators[kind](spec, h)
 
 

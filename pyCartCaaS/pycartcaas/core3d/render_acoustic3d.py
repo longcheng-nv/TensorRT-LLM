@@ -1,8 +1,7 @@
 """CPU visualization of actual multi-plane pressure-fluctuation candidates.
 
 Neither temporal demeaning nor an exterior display subset separates sound
-from hydrodynamics. Frames without ``planes_json`` provide exactly the three
-centre planes (xy, xz, yz), never nine.
+from hydrodynamics. Legacy files provide exactly three planes, never nine.
 """
 from __future__ import annotations
 import hashlib
@@ -22,7 +21,7 @@ def _sha(path):
 
 
 def read_planes(path):
-    """Read source p/u only; Q/speed volumes a frame may also store are never decompressed."""
+    """Read source p/u only; legacy Q/speed volumes are never decompressed."""
     with np.load(path,allow_pickle=False) as frame:
         if 'planes_json' in frame:
             records=json.loads(str(frame['planes_json']));planes=[]
@@ -217,6 +216,10 @@ def render_acoustic_candidates(run,output,*,window=(25.,50.),exterior_radius=1.3
             'exterior_RMS_maximum':float(np.sqrt(rms[k][outer[k]]).max()) if outer[k].any() else None})
     np.savez_compressed(output/'pressure_fluctuation_statistics.npz',**derived)
     mesh,body_info=_body(run,case);omega=np.asarray(case.get('omega',[0,0,0]),float);center=np.asarray(case.get('rotation_center',[0,0,0]),float)
+    from .bodies import vertex_poser,dominant_blade_rate,read_bodies_json
+    poser=vertex_poser(run,case,mesh)   # several rigid bodies: each with its own motion
+    if poser is not None:blade_count,omega_norm=dominant_blade_rate(read_bodies_json(run) or mesh.metadata.get('bodies'))
+    else:blade_count,omega_norm=case['geometry'].get('blades',3),np.linalg.norm(omega)
     products={};gif_indices=np.unique(np.linspace(0,len(selected)-1,min(len(selected),gif_max_frames)).astype(int)).tolist()
     ncols=3;nrows=math.ceil(len(planes)/ncols)
     modes=[('core',masks,bounds[0],'pressure',means),('exterior',outer,bounds[1],'pressure',means)]
@@ -235,7 +238,7 @@ def render_acoustic_candidates(run,output,*,window=(25.,50.),exterior_radius=1.3
         previews=[];clipped=0;total=0
         with writer.saving(fig,str(movie),dpi=dpi):
             for display_index,source_index in enumerate(selected):
-                current=read_planes(paths[source_index]);vertices=rigid_pose(mesh.vertices,omega,current['time'],center)
+                current=read_planes(paths[source_index]);vertices=poser(current['time']) if poser is not None else rigid_pose(mesh.vertices,omega,current['time'],center)
                 for k,(ax,row) in enumerate(zip(active,current['planes'])):
                     ax.clear();fluct=row[field]-field_means[k];mask=maskset[k]
                     clipped+=int((np.abs(fluct[mask])>bound).sum());total+=int(mask.sum())
@@ -246,7 +249,7 @@ def render_acoustic_candidates(run,output,*,window=(25.,50.),exterior_radius=1.3
                     ax.set(xlabel=row['horizontal_axis'],ylabel=row['vertical_axis'],aspect='equal',
                         title=f"{row['orientation'].upper()} | {row['normal_axis']}={row['actual_coordinate']:.5g}")
                 field_title='Mean-removed static-pressure fluctuation' if field=='pressure' else 'Mean-removed native 3-D divergence'
-                title.set_text(f"{case['case']} | B={case['geometry'].get('blades',3)} | actual t={current['time']:.6f}, step={current['iteration']}\n{field_title}; not separated pure sound | {'core' if mode=='core' else f'exterior core r>{exterior_radius:g}, not a far field'}")
+                title.set_text(f"{case['case']} | B={blade_count} | actual t={current['time']:.6f}, step={current['iteration']}\n{field_title}; not separated pure sound | {'core' if mode=='core' else f'exterior core r>{exterior_radius:g}, not a far field'}")
                 writer.grab_frame()
                 if display_index in gif_indices:
                     fig.canvas.draw();rgb=np.asarray(fig.canvas.buffer_rgba())[...,:3]
@@ -273,7 +276,7 @@ def render_acoustic_candidates(run,output,*,window=(25.,50.),exterior_radius=1.3
     fig.savefig(output/'pressure_fluctuation_RMS.png',dpi=140);plt.close(fig)
     axis_diagnostics=_axis_space_time(run,paths,times,weights,selected,cfg,output,plt,exterior_radius)
     description={'schema':'pycartcaas.acoustic-candidate-visualization.v1','status':'rendered',
-        'blade_count':case['geometry'].get('blades',3),
+        'blade_count':blade_count,
         'source_directory':str(run),'source_kind':first['source_kind'],'source_frames_sha256':source_hashes,
         'source_case_sha256':_sha(run/'case.json'),'source_times':times.tolist(),'selected_actual_frame_times':times[selected].tolist(),
         'mean_definition':'Local temporal mean with piecewise-linear endpoint integration and normalized trapezoidal weights; no interpolated animation frames.',
@@ -281,7 +284,7 @@ def render_acoustic_candidates(run,output,*,window=(25.,50.),exterior_radius=1.3
         'acoustic_separation_performed':False,'pure_acoustic_pressure_available':False,
         'native_dilatation_plane_visualization_available':has_native_divergence,
         'exterior_definition':{'radius':exterior_radius,'physical_core_only':True,'meaning':'Display subset outside a sphere; not an acoustic or far-field filter.'},
-        'sampling':sampling_summary(times,case['geometry'].get('blades',3),np.linalg.norm(omega),start,end),
+        'sampling':sampling_summary(times,blade_count,omega_norm,start,end),
         'planes':plane_stats,'products':products,'axis_pressure_divergence':axis_diagnostics,
         'body_visualization':body_info,'pose_definition':'Original geometry transformed at absolute Omega*t',
         'color_limits':'99.5 percentile of deterministic spatial samples, at most 1024 per plane per actual frame. Fixed across clip; clipping fraction recorded; raw fields unchanged.',

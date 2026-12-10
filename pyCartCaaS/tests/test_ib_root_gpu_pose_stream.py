@@ -91,3 +91,28 @@ def test_creation_restores_callers_device_and_cache_hits_do_not_enter_device():
     cp.local.device = 5
     assert helper._pose_stream(cp, 4) is value
     assert cp.local.device == 5 and len(cp.entered_devices) == 1
+
+
+class PriorityFakeCuPy(FakeCuPy):
+    def stream(self, *, non_blocking, priority=None):
+        value = super().stream(non_blocking=non_blocking)
+        value.priority = priority
+        return value
+
+
+def test_prio_option_creates_the_ib_streams_at_the_highest_priority(monkeypatch):
+    helper = module()
+    monkeypatch.setenv('PCC_IB_ROOT_FAST', 'iters=1,prio')
+    cp = PriorityFakeCuPy()
+    stream = helper._prio_pose_stream(cp, 0)
+    assert stream.priority == -1024 and stream.non_blocking      # clamped by CUDA to the greatest priority
+    assert helper._prio_pose_stream(cp, 0) is stream and helper._pose_stream(cp, 0) is not stream
+    assert helper._pose_stream(cp, 0).priority is None           # the unchanged default stream
+    assert helper.ib_side_stream(cp).priority == -1024
+
+
+def test_default_ib_streams_keep_the_plain_constructor(monkeypatch):
+    helper = module()
+    monkeypatch.setenv('PCC_IB_ROOT_FAST', 'iters=1,predict')
+    cp = PriorityFakeCuPy()
+    assert helper._pose_stream(cp, 0).priority is None and helper.ib_side_stream(cp).priority is None

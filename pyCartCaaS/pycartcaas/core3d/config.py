@@ -16,8 +16,7 @@ class CaseConfig3D:
     In N-S runs the physical interior retains stresses/heat conduction, while
     the PML is inviscid, as selected in section 3.2.1 of the thesis. The outer
     three cells terminate the attenuated layer at the uniform reference state.
-    ``boundary_condition="sponge"`` replaces the PML by a sponge layer
-    (``sponge_cells``, ``sponge_strength``); ``"farfield"`` uses no layer.
+    ``sponge`` remains an explicit option for reproducing historical results.
     """
     nx: int = 48
     ny: int = 40
@@ -49,6 +48,8 @@ class CaseConfig3D:
     sponge_cells: int = 6
     sponge_strength: float = 4.0
     filter_sigma: float = 0.02
+    channel_wall_planes: tuple[str, float, float] | None = None
+    wall_refinement: str | dict | bool | None = None
     dc_filter_enabled: bool = False
     dc_filter_threshold: float = 1.0e-5
     dc_filter_scale: float = 1.0
@@ -57,7 +58,7 @@ class CaseConfig3D:
     compile_rhs: bool = False
     low_memory_rk: bool = False
     # Execution schedules only: all spatial and temporal operators stay fixed.
-    # Both are opt-in (default False).
+    # These candidates remain opt-in until qualified on the target GPUs.
     overlap_halo: bool = False
     streamed_energy_rhs: bool = False
     # Low-memory SSPRK3 registers (requires low_memory_rk): one fresh stage
@@ -74,7 +75,7 @@ class CaseConfig3D:
     # round-off differences only).
     fused_energy_kernels: bool = False
     # Implementation of the fused energy-direction kernel: "triton" (the
-    # default) or "cute_dsl" (core3d/energy_cute.py: same operators,
+    # qualified default) or "cute_dsl" (core3d/energy_cute.py: same operators,
     # shared-memory tiles; FMA-level round-off differences only).
     energy_kernel_backend: str = "triton"
     # Adaptive DC filter passes of the distributed solver: "torch" (compiled
@@ -87,10 +88,36 @@ class CaseConfig3D:
     filter_backend: str = "torch"
     total_steps: int = 100
     # Thesis 3.2.2 smooth stretched mesh (core3d/mesh.py), canonical JSON text;
-    # None keeps the uniform grid and its uniform-spacing operators.
+    # None keeps the uniform grid and every historical operator unchanged.
     mesh: str | None = None
+    # Explicit LES (core3d/sgs.py, docs/LES_3D.md): subgrid eddy viscosity added to the molecular viscosity of
+    # the energy-stable N-S operator. "none" keeps every operator unchanged; "smagorinsky", "wale" or "vreman";
+    # les_constant None takes the model default (0.17, 0.5, 2.5 * 0.17^2).
+    les_model: str = "none"
+    les_constant: float | None = None
+    # Steps between evaluations of the eddy-viscosity part of the explicit time-step limit (one velocity-gradient
+    # pass); the last value is reused in between, never below the current molecular limit. 1 evaluates every step.
+    les_dt_interval: int = 10
+    # Constant body force per unit mass (an acceleration, e.g. the mean pressure gradient driving a periodic channel)
+    # added to the momentum RHS as rho f and to the energy RHS as m . f; body_force_bounds = (x0, x1, y0, y1, z0, z1)
+    # restricts it to cell centres inside that box (None: everywhere). None keeps every operator unchanged.
+    body_force: tuple[float, float, float] | None = None
+    body_force_bounds: tuple[float, float, float, float, float, float] | None = None
+    # Molecular and eddy viscosity only for cell centres inside this box (x0, x1, y0, y1, z0, z1); zero outside
+    # (energy-stable operator). For wall-modelled immersed walls: the wall model supplies the wall shear, so no
+    # viscous / subgrid flux may cross the wall band into fictitious fluid behind it. None: viscosity everywhere.
+    viscous_bounds: tuple[float, float, float, float, float, float] | None = None
 
     def __post_init__(self):
+        if self.wall_refinement is not None:
+            from ..wall_refinement import request
+            object.__setattr__(self,"wall_refinement",request(self.wall_refinement,"xyz"))
+        if self.channel_wall_planes is not None:
+            planes=tuple(self.channel_wall_planes)
+            if (len(planes)!=3 or planes[0] not in self.periodic_axes or
+                    not all(isinstance(v,(int,float)) and math.isfinite(v) for v in planes[1:]) or planes[1]>=planes[2]):
+                raise ValueError("channel_wall_planes needs a periodic direction and ordered finite wall face coordinates")
+            object.__setattr__(self,"channel_wall_planes",(planes[0],float(planes[1]),float(planes[2])))
         if self.mesh is not None:
             from .mesh import normalize_mesh_spec
             object.__setattr__(self, "mesh", normalize_mesh_spec(self.mesh))
@@ -138,6 +165,27 @@ class CaseConfig3D:
             raise ValueError("viscosity_law must be constant or sutherland")
         if self.viscous_scheme not in ("composed","direct_laplacian","energy_stable"):
             raise ValueError("viscous_scheme must be composed, direct_laplacian or energy_stable")
+        if self.les_model not in ("none", "smagorinsky", "wale", "vreman"):
+            raise ValueError("les_model must be none, smagorinsky, wale or vreman")
+        if self.les_model != "none" and (self.ns_flag != 1 or self.viscous_scheme != "energy_stable"):
+            raise ValueError("les_model requires energy_stable Navier-Stokes (ns_flag=1)")
+        if self.les_constant is not None and not (math.isfinite(self.les_constant) and self.les_constant > 0):
+            raise ValueError("les_constant must be positive (or None for the model default)")
+        if isinstance(self.les_dt_interval, bool) or int(self.les_dt_interval) != self.les_dt_interval or self.les_dt_interval < 1:
+            raise ValueError("les_dt_interval must be a positive integer")
+        if self.body_force is not None:
+            if len(self.body_force) != 3 or not all(math.isfinite(float(v)) for v in self.body_force):
+                raise ValueError("body_force must contain three finite components")
+        if self.viscous_bounds is not None:
+            vb = tuple(float(v) for v in self.viscous_bounds)
+            if len(vb) != 6 or any(not vb[2 * i] < vb[2 * i + 1] for i in range(3)):
+                raise ValueError("viscous_bounds must be (x0, x1, y0, y1, z0, z1) with lower < upper")
+            if not (self.ns_flag == 1 and self.viscous_scheme == "energy_stable"):
+                raise ValueError("viscous_bounds requires the energy-stable Navier-Stokes operator")
+        if self.body_force_bounds is not None:
+            b = tuple(float(v) for v in self.body_force_bounds)
+            if len(b) != 6 or any(math.isnan(v) for v in b) or not all(b[2 * i] < b[2 * i + 1] for i in range(3)):
+                raise ValueError("body_force_bounds must be (x0, x1, y0, y1, z0, z1) with lower < upper")
         if any(a not in ("x","y","z") for a in self.periodic_axes):
             raise ValueError("periodic_axes must contain x, y, z")
         if len(set(self.periodic_axes)) != len(self.periodic_axes):
@@ -170,28 +218,31 @@ class CaseConfig3D:
             speed2=sum(v*v for v in self.velocity)
             if speed2 >= 1:
                 raise ValueError("Thesis nonlinear PML requires a subsonic reference flow")
-            if sum(abs(v)>1.e-14 for v in self.velocity)>1:
-                raise ValueError("Thesis PML supports x/y/z-aligned reference flow; oblique mean flow needs a separate PML formulation")
+            if sum(abs(v)>1.e-14 for v in self.velocity)>1 and len(self.periodic_axes)!=2:
+                raise ValueError("The oblique-flow side PML requires one open axis and two periodic axes; "
+                                 "intersecting oblique PML faces require corner equations")
 
     @property
     def absorbing_cells(self):
-        """Absorbing-layer width in cells: 0 for farfield, sponge_cells for the sponge,
-        pml_cells for the PML (sponge_cells when pml_cells is None).
+        """Layer width; None preserves the historical constructor's width.
 
-        Case files write pml_cells explicitly. A saved case without a boundary
-        name is read as a sponge case (from_dict), so its PDE is unchanged.
+        New case files always write pml_cells explicitly. Legacy checkpoint
+        readers explicitly select sponge, rather than changing their PDE.
         """
         if self.boundary_condition == "farfield":return 0
         if self.boundary_condition == "sponge":return self.sponge_cells
         return self.sponge_cells if self.pml_cells is None else self.pml_cells
 
     @classmethod
-    def from_dict(cls, values, **overrides):
-        """Read a saved case; a case without a boundary_condition entry is read as a sponge case."""
+    def from_dict(cls, values, *, legacy=False, **overrides):
+        """New cases default to PML; old checkpoints and explicit sponge-only inputs retain sponge."""
         values=dict(values)
-        values.setdefault("boundary_condition","sponge")
+        sponge_only = any(k in values for k in ("sponge_cells", "sponge_strength")) and not any(
+            k.startswith("pml_") for k in values)
+        if legacy or sponge_only:
+            values.setdefault("boundary_condition","sponge")
         values.update(overrides)
-        for name in ("origin","periodic_axes","freestream_velocity"):
+        for name in ("origin","periodic_axes","freestream_velocity","body_force","body_force_bounds","viscous_bounds"):
             if values.get(name) is not None:values[name]=tuple(values[name])
         return cls(**values)
 
@@ -209,10 +260,13 @@ class CaseConfig3D:
             consistent = periodic == uniform
         if not consistent:
             raise ValueError(f"periodic_axes must be the mesh's periodic_cells axes {sorted(uniform)}")
-        if self.boundary_condition != "nonlinear_pml" or not self.pml_cells:
+        from .mesh import is_wall_mesh
+        wall_grid=is_wall_mesh(self.mesh)
+        if not wall_grid and (self.boundary_condition != "nonlinear_pml" or not self.pml_cells):
             raise ValueError("A stretched mesh requires boundary_condition='nonlinear_pml' and explicit pml_cells")
         if self.ns_flag and self.viscous_scheme != "energy_stable":
-            raise ValueError("A stretched mesh supports the energy_stable viscous scheme only")
+            if not (wall_grid and self.viscous_scheme=="composed"):
+                raise ValueError("A stretched mesh supports the energy_stable viscous scheme; wall bands also support composed gradients")
         axes = build_mesh(self.mesh, self.pml_cells)
         counts = (self.nx, self.ny, slab or self.nz)
         if tuple(a.n for a in axes) != counts:

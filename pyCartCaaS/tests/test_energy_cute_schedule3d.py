@@ -1,5 +1,5 @@
-"""CuTe energy kernel schedules (S viscous skip, B batched epilogue, K register cap, H division guard)
-are bitwise-identical.
+"""CuTe energy kernel schedules (S viscous skip, B batched epilogue, K register cap, H division guard,
+X reciprocal division) are bitwise-identical.
 
 Every letter combination of energy_cute.SCHEDULE must give the same bits (signed zeros included) as
 the plain schedule on the thesis stretched mesh with nonlinear-PML boxes, for every SSPRK3 stage and
@@ -26,7 +26,7 @@ import test_stretched_mesh3d as S  # noqa: E402
 from pycartcaas.core3d import energy_cute  # noqa: E402
 from pycartcaas.core3d.energy_streaming import prepare_streamed_energy_fields  # noqa: E402
 
-SCHEDULES = ('', 'S', 'B', 'BS', 'K', 'BSK', 'H', 'BSH', 'BSKH')
+SCHEDULES = ('', 'S', 'B', 'BS', 'K', 'BSK', 'H', 'BSH', 'BSKH', 'V', 'BSHV', 'X', 'BSHX')
 
 
 def _bits(t):

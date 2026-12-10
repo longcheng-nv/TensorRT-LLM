@@ -3,7 +3,7 @@
 pyCartCaaS is a Python/GPU high-order finite-difference solver for computational aeroacoustics and
 compressible flow on Cartesian grids: DRP7 spatial differencing, low-dissipation Runge-Kutta time
 marching, PML absorbing boundaries, high-order and discontinuity-capturing filters, and
-immersed-boundary bodies. This branch is a code record (2026-11-29), not an official release.
+immersed-boundary bodies. This branch records the 3-D Hopper solver optimizations through 2026-12-09.
 
 ## Contents
 
@@ -15,7 +15,7 @@ immersed-boundary bodies. This branch is a code record (2026-11-29), not an offi
   in Triton and CuTe DSL; CUDA-graph capture of whole steps.
 - `pycartcaas/core3d/`, `pycartcaas/geometry3d/` - 3-D compressible Euler / Navier-Stokes solver:
   surface meshing of analytic, OBJ and STL geometry, influence-matrix immersed boundaries for moving
-  rigid bodies, nonlinear PML, smooth stretched meshes, z-slab multi-GPU decomposition with NCCL,
+  rigid bodies, nonlinear PML, smooth stretched meshes, z-slab and Cartesian multi-GPU decomposition,
   checkpoint / restart, pressure probes, acoustic planes and rendering.
 - top-level `pycartcaas/*.py` - small reference utilities (backend abstraction, DRP7, LDDRK, halo,
   a minimal Euler solver `CartCaaSSolver` with `CaseConfig`) kept as teaching examples.
@@ -85,6 +85,12 @@ outflow sponge) or `run_flow_over_cylinder_mach03.py` (Euler, Ma 0.3).
   once the selected GPUs are idle.
 - Case files: `examples/three_dimensional/configs/`; geometries: `examples/three_dimensional/geometries/`.
 
+## Hopper rotor optimization
+
+The distributed solver supports Cartesian halo exchange, split interior/boundary execution, and warm-started immersed-boundary solves. The full-domain run with the lowest measured mean used 32 H200 GPUs and took 320.839 ms per accepted step. The 144-GPU estimate has been evaluated at three sampled flow states. An end-to-end measurement on 144 GPUs is still outstanding. [Measured results and timing assumptions](docs/ROTOR_H200_MIXED_49MS.html) · [Solver options](docs/PERFORMANCE_OPTIONS_3D.md)
+
+Run the [standalone Cartesian pressure-pulse example](examples/three_dimensional/benchmark_cartesian_pulse.py) for a small checkpoint/restart test. The [coupled rotor benchmark guide](examples/three_dimensional/ROTOR_CARTESIAN.md) lists the external mesh and marker inputs needed to run the full 11 + 9 case.
+
 ## Documentation
 
 - [TUTORIAL.md](TUTORIAL.md) - 2-D components and API; [architecture_diagram.md](architecture_diagram.md).
@@ -104,4 +110,4 @@ outflow sponge) or `run_flow_over_cylinder_mach03.py` (Euler, Ma 0.3).
 
 ## License
 
-Apache License 2.0 (the license of TensorRT-LLM); see [LICENSE](LICENSE).
+The solver code uses the [Apache License 2.0](LICENSE). The derived 11 + 9 rotor geometry uses CC BY 4.0. [Geometry source, attribution and modifications](examples/three_dimensional/geometry/cror_open_rotor/README.md)

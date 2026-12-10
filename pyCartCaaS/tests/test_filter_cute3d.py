@@ -87,3 +87,33 @@ def test_distributed_single_rank_path_matches_torch_backend(periodic):
         results[backend] = solver._filter_owned(q.clone()).clone()
     a, b = results['torch'], results['cute_dsl']
     assert float((a - b).abs().max()) <= TOL * float(a.abs().max()), periodic
+
+
+@pytest.mark.parametrize('mode', ['1', 'async', 'async2', 'async3', 'async6'])
+@pytest.mark.parametrize('shape', [(37, 29, 41), (70, 17, 66), (5, 12, 9), (33, 9, 40), (1, 8, 8)])
+@pytest.mark.parametrize('px,py', [(False, False), (True, True)])
+def test_pipelined_staging_is_bitwise(mode, shape, px, py, monkeypatch):
+    """PCC_CUTE_FILTER_PIPE=1 (plane p + 1 staged in registers during the passes of plane p) and =asyncN (ring
+    of N cp.async plane buffers) give the same bits as the plain staging."""
+    zo, ny, nx = shape
+    g = torch.Generator(device='cuda').manual_seed(11 + zo + ny + nx)
+    rnd = lambda *s: torch.randn(s, dtype=torch.float64, device='cuda', generator=g)  # noqa: E731
+    q = 1 + .1 * rnd(5, zo, ny, nx)
+    lower = 1 + .1 * rnd(5, 3, ny, nx)
+    upper = 1 + .1 * rnd(5, 3, ny, nx)
+    monkeypatch.setenv('PCC_CUTE_FILTER_PIPE', '0')
+    plain = filter_owned_cute(q, lower, upper, .0173, periodic_x=px, periodic_y=py)
+    monkeypatch.setenv('PCC_CUTE_FILTER_PIPE', mode)
+    piped = filter_owned_cute(q, lower, upper, .0173, periodic_x=px, periodic_y=py)
+    assert torch.equal(plain.view(torch.int64), piped.view(torch.int64)), (mode, shape, px, py)
+
+
+def test_pipe_mode_is_validated(monkeypatch):
+    from pycartcaas.core3d import filter_cute
+    for value, expected in (('0', (False, 0)), ('1', (True, 0)), ('async', (False, 4)), ('ASYNC3', (False, 3))):
+        monkeypatch.setenv('PCC_CUTE_FILTER_PIPE', value)
+        assert filter_cute._pipe_mode() == expected
+    for value in ('2', 'async1', 'async9', 'fast'):
+        monkeypatch.setenv('PCC_CUTE_FILTER_PIPE', value)
+        with pytest.raises(ValueError):
+            filter_cute._pipe_mode()

@@ -261,12 +261,16 @@ def _body(directory, case, maximum_faces=8000):
     if path.exists():
         mesh = load_geometry(path)
         description = "Stored reference geometry surface.obj"
+    elif case.get("bodies") is not None:
+        from .bodies import build_bodies_mesh
+        mesh = build_bodies_mesh(case)
+        description = "Input bodies at the stored simulation surface_edge"
     else:
         geometry = case["geometry"]
         source = directory / geometry if isinstance(geometry, str) else geometry
         mesh = load_geometry(source, case["surface_edge"]) if isinstance(source, Path) else generate_surface(source, case["surface_edge"])
         description = "Input geometry at the stored simulation surface_edge"
-    if len(mesh.faces) > maximum_faces and isinstance(case["geometry"], dict):
+    if len(mesh.faces) > maximum_faces and isinstance(case.get("geometry"), dict):
         edge = float(case["surface_edge"]) * math.sqrt(len(mesh.faces) / maximum_faces) * 1.05
         mesh = generate_surface(case["geometry"], edge)
         description = "Same analytic body regenerated at a coarser display edge; CFD mesh unchanged"
@@ -306,9 +310,11 @@ def render_long_animations(directory, *, fps=12, dpi=90, max_frames=None, iso_fi
         iso_level = case.get("vortex_isovalue")
     inspection = inspect_frames(paths, iso_field=iso_field, iso_level=iso_level, positive_percentile=positive_percentile)
     mesh, body_info = _body(directory, case)
-    geometry_center = case["geometry"].get("center", mesh.metadata.get("center", [0., 0., 0.])) if isinstance(case["geometry"], dict) else mesh.metadata.get("center", [0., 0., 0.])
+    geometry_center = case["geometry"].get("center", mesh.metadata.get("center", [0., 0., 0.])) if isinstance(case.get("geometry"), dict) else mesh.metadata.get("center", [0., 0., 0.])
     center = np.asarray(case.get("rotation_center", geometry_center), float)
     omega = np.asarray(case.get("omega", [0., 0., 0.]), float)
+    from .bodies import vertex_poser
+    poser = vertex_poser(directory, case, mesh)   # several rigid bodies: each with its own motion
     gif_indices = np.unique(np.linspace(0, len(paths)-1, min(len(paths), gif_max_frames)).astype(int)).tolist()
     products = {}
     for mode, basename in (("pressure", "pressure_slices"), ("speed", "speed_slices"), ("vortex", "vortex_3d")):
@@ -335,7 +341,7 @@ def render_long_animations(directory, *, fps=12, dpi=90, max_frames=None, iso_fi
             for index, path in enumerate(paths):
                 with np.load(path, allow_pickle=False) as frame:
                     time = float(frame["time"])
-                    vertices = rigid_pose(mesh.vertices, omega, time, center)
+                    vertices = poser(time) if poser is not None else rigid_pose(mesh.vertices, omega, time, center)
                     for ax in axes:
                         ax.clear()
                     if mode != "vortex":
@@ -449,6 +455,8 @@ def write_long_run_html(directory):
     page += '<p>实际背景六阶滤波σ='+esc(str(cfg.get("filter_sigma")))+'，filter_reference_dt='+esc(str(case.get("filter_reference_dt")))+'；ADCF阈值='+esc(str(cfg.get("dc_filter_threshold")))+'。背景滤波按参考时间缩放，ADCF仍在每次RK投影前施加；数值高频阻尼不是物理黏性。</p>'
     page += '<p class="note">压力为瞬时静压减背景静压，包含水动力与声学成分；速度图为真实速度模。源solid_mask_xy/xz/yz将闭合实体内部显示为灰色，它不是外部流体；三条公共交线掩码须一致。原始NPZ压力、速度及外部波形完全保留，显示掩码不是旧边界入射波的主因或修复。三维涡面来自原生CFD导数后降采样的体标量，使用全段固定正阈值，绝不是切面替代品。实体内部按保存的solid_mask_3d排除；涡面可能在实体或显示ROI边界截断。降采样及明确记录的marching-cubes步长限制显示分辨率，不能据此认定所有细尺度都已解析。所有帧对应已保存时刻，未合成中间流场。单个加密分辨率及有限时窗不建立网格收敛、统计平稳或工程远场噪声精度。</p>'
     page += '<p class="note">固定涡面阈值：'+esc(str(animation["iso_field"]))+' = '+esc(str(animation["fixed_isovalue"]))+'；物理尺度记录：'+esc(json.dumps(animation.get("threshold_physical_scale", animation["threshold_selection"]), ensure_ascii=False))+'。阈值全段不变；低于阈值的空帧如实显示。</p>'
+    from .render3d import _cror_pressure_media, _cror_vortex_media
+    page += _cror_pressure_media(directory) + _cror_vortex_media(directory)
     for mode, product in animation["products"].items():
         page += f'<section><h2>{names[mode]}</h2><video controls loop preload="metadata" poster="{esc(product["poster"])}"><source src="{esc(product["movie"])}" type="video/mp4"></video><p><a href="{esc(product["movie"])}">MP4</a> · <a href="{esc(product["gif"])}">GIF预览</a> · {product["frames"]}实际帧</p></section>'
     for name, label in (("history.png", "载荷与直接静压历史"), ("spectrum.png", "有限窗口频谱"), ("surface.png", "表面网格")):

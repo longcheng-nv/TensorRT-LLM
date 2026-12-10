@@ -98,7 +98,7 @@ __all__ = ['DeviceCSR']
 
 
 # ---------------------------------------------------------------------------
-# Device root preparation: the root's geometry preparation on the GPU (Gram, Morton order, blocks)
+# IB-9: the root's geometry preparation on the device (Gram, Morton order, blocks)
 # ---------------------------------------------------------------------------
 # SciPy's csr_matmat (C = A @ B with A = I, B = I.T) sums, for every output entry (i,k),
 #     sums[k] += A[i,j] * B[j,k]
@@ -106,15 +106,16 @@ __all__ = ['DeviceCSR']
 # One thread per row reproduces exactly that order (separately rounded multiply and add);
 # only the order of a row's stored columns may differ, which no consumer depends on.
 _GRAM_SOURCE = r'''
-extern "C" __global__ void ib_gram_rows(const int rows, const int maxk,
+extern "C" __global__ void ib_gram_rows(const int first, const int rows, const int maxk,
     const int* __restrict__ ip, const int* __restrict__ ij, const double* __restrict__ ix,
     const int* __restrict__ tp, const int* __restrict__ tj, const double* __restrict__ tx,
     int* __restrict__ count, int* __restrict__ cols, double* __restrict__ vals,
     int* __restrict__ overflow) {
-    const int i = blockDim.x * blockIdx.x + threadIdx.x;
-    if (i >= rows) return;
-    int* c = cols + (long long)i * maxk;
-    double* v = vals + (long long)i * maxk;
+    const int row = blockDim.x * blockIdx.x + threadIdx.x;
+    if (row >= rows) return;
+    const int i = first + row;
+    int* c = cols + (long long)row * maxk;
+    double* v = vals + (long long)row * maxk;
     int n = 0;
     for (int a = ip[i]; a < ip[i + 1]; ++a) {
         const int j = ij[a];
@@ -125,33 +126,40 @@ extern "C" __global__ void ib_gram_rows(const int rows, const int maxk,
             int s = 0;
             while (s < n && c[s] != k) ++s;
             if (s == n) {
-                if (n == maxk) { atomicExch(overflow, 1); count[i] = -1; return; }
+                if (n == maxk) { atomicExch(overflow, 1); count[row] = -1; return; }
                 c[n] = k; v[n] = 0.; ++n;
             }
             v[s] = v[s] + p;
         }
     }
-    count[i] = n;
+    count[row] = n;
 }
-extern "C" __global__ void ib_gram_blocks(const int rows, const int maxk, const int bs,
+extern "C" __global__ void ib_gram_blocks(const int first, const int rows, const int maxk, const int bs,
     const int* __restrict__ count, const int* __restrict__ cols, const double* __restrict__ vals,
-    const long long* __restrict__ position, double* __restrict__ blocks,
+    const double* __restrict__ normals, const long long* __restrict__ position, double* __restrict__ blocks,
     unsigned long long* __restrict__ nonzero, int* __restrict__ bad_diagonal) {
-    const int i = blockDim.x * blockIdx.x + threadIdx.x;
-    if (i >= rows) return;
+    const int row = blockDim.x * blockIdx.x + threadIdx.x;
+    if (row >= rows || count[row] < 0) return;
+    const int i = first + row;
     const long long pi = position[i];
     const long long block = pi / bs;
-    const int* c = cols + (long long)i * maxk;
-    const double* v = vals + (long long)i * maxk;
+    const int* c = cols + (long long)row * maxk;
+    const double* v = vals + (long long)row * maxk;
     unsigned long long kept = 0;
     int diagonal = 0;
-    for (int s = 0; s < count[i]; ++s) {
-        if (v[s] == 0.) continue;            // SciPy drops exact zeros
+    for (int s = 0; s < count[row]; ++s) {
+        double value = v[s];
+        if (normals) {
+            const double* ni = normals + 3LL * i;
+            const double* nk = normals + 3LL * c[s];
+            value = ((ni[0] * value) * nk[0] + (ni[1] * value) * nk[1]) + (ni[2] * value) * nk[2];
+        }
+        if (value == 0.) continue;
         ++kept;
-        if (c[s] == i) diagonal = v[s] > 0.;
+        if (c[s] == i) diagonal = value > 0.;
         const long long pk = position[c[s]];
         if (pk / bs == block)
-            blocks[(pi * bs) + (pk % bs)] = v[s];   // == ((block*bs + pi%bs)*bs + pk%bs)
+            blocks[pi * bs + pk % bs] = value;
     }
     atomicAdd(nonzero, kept);
     if (!diagonal) atomicExch(bad_diagonal, 1);
@@ -159,6 +167,8 @@ extern "C" __global__ void ib_gram_blocks(const int rows, const int maxk, const 
 '''
 
 _GRAM_KERNELS = {}
+GRAM_WORKSPACE_BYTES = 64 * 1024**2
+GRAM_ROW_NEIGHBORS = 256
 
 
 def _gram_kernels(cp):
@@ -192,8 +202,8 @@ def morton_order_device(cp, points):
     import os
     options = [token.strip() for token in os.environ.get("PCC_IB_ROOT_FAST", "").split(",")]
     if "morton" in options and integer.flags.c_contiguous and len(points) < 2**31:
-        # Opt-in (PCC_IB_ROOT_FAST=...,morton): the 45 bit-interleaving steps (180 elementwise launches) in
-        # one integer kernel; the same shifts, masks and ors, hence the same codes.
+        # Opt-in (2026-11-07): the 45 bit-interleaving steps (180 elementwise launches) in one integer kernel;
+        # the same shifts, masks and ors, hence the same codes.
         key = (id(cp), cp.cuda.Device().id)
         if key not in _MORTON_KERNELS:
             _MORTON_KERNELS[key] = cp.RawKernel(_MORTON_SOURCE, 'ib_morton_code', options=('--std=c++11',))
@@ -221,11 +231,11 @@ class DevicePrincipalBlocks:
 
 
 def device_root_preparation(cp, interpolation, active_coordinates, *, block_size, max_block_bytes,
-                            maxk=256):
-    """Device twin of ib_geometry_prefetch._root_preparation (Navier-Stokes, large strategy).
+                            normals=None, maxk=GRAM_ROW_NEIGHBORS):
+    """Device twin of the host large-block preparation for a full or normal projection.
 
     Returns (I, blocks, gram_nnz): the interpolation as an int32 cupyx CSR, the principal
-    geometry blocks of I I.T in Morton order and the Gram's stored-entry count, all equal to the
+    geometry blocks in Morton order and the Gram's stored-entry count, all equal to the
     host construction (blocks/order bit for bit). Raises ValueError on a nonpositive Gram
     diagonal, exactly like the host check. ``None`` for blocks means a row had more than
     ``maxk`` Gram neighbours: the caller must use the host preparation instead.
@@ -235,22 +245,29 @@ def device_root_preparation(cp, interpolation, active_coordinates, *, block_size
     rows = interpolation.shape[0]
     bs, number, storage = block_layout(rows, block_size, max_block_bytes)
     host = interpolation.tocsr()
+    if max(*host.shape, host.nnz) >= 2**31:
+        raise ValueError("Device Gram construction requires 32-bit CSR indices")
     I = cs.csr_matrix((cp.asarray(host.data.astype(np.float64, copy=False)),
                        cp.asarray(host.indices.astype(np.int32, copy=False)),
                        cp.asarray(host.indptr.astype(np.int32, copy=False))), shape=host.shape)
     IT = I.T.tocsr()   # values permuted only; rows hold ascending marker indices like SciPy's
     gram_rows, gram_blocks = _gram_kernels(cp)
-    count = cp.empty(rows, dtype=cp.int32)
-    cols = cp.empty((rows, maxk), dtype=cp.int32)
-    vals = cp.empty((rows, maxk), dtype=cp.float64)
+    if maxk < 1:
+        raise ValueError("maxk must be positive")
+    import os
+    parallel_anchor = (os.getenv("PCC_WALL_ANCHOR_GRAM") == "parallel"
+                       and maxk <= 256 and I.has_canonical_format)
+    if parallel_anchor:
+        from .ib_gram_anchor import kernels
+        gram_rows = kernels(cp.cuda.Device().id)[0]
+    # Tile the transient Gram rows. Only principal blocks survive on the device.
+    capacity = min(rows, max(1, GRAM_WORKSPACE_BYTES // (12 * maxk + 4)))
+    count = cp.empty(capacity, dtype=cp.int32)
+    cols = cp.empty((capacity, maxk), dtype=cp.int32)
+    vals = cp.empty((capacity, maxk), dtype=cp.float64)
     overflow = cp.zeros(1, dtype=cp.int32)
-    grid = ((rows + 127) // 128,)
-    gram_rows(grid, (128,), (np.int32(rows), np.int32(maxk), I.indptr, I.indices, I.data,
-                             IT.indptr, IT.indices, IT.data, count, cols, vals, overflow))
-    if int(overflow.get()[0]):
-        return I, None, None
     # Morton order of the marker interpolation first moments (host: I @ coordinates).
-    coordinates = (active_coordinates if isinstance(active_coordinates, cp.ndarray)      # device pose
+    coordinates = (active_coordinates if isinstance(active_coordinates, cp.ndarray)      # IB-10 device pose
                    else cp.asarray(np.ascontiguousarray(active_coordinates, dtype=np.float64)))
     points = DeviceCSR.from_cupy(cp, I).apply(coordinates)
     order = morton_order_device(cp, points).astype(cp.int64)
@@ -259,8 +276,28 @@ def device_root_preparation(cp, interpolation, active_coordinates, *, block_size
     blocks = cp.zeros((number, bs, bs), dtype=cp.float64)
     nonzero = cp.zeros(1, dtype=cp.uint64)
     bad = cp.zeros(1, dtype=cp.int32)
-    gram_blocks(grid, (128,), (np.int32(rows), np.int32(maxk), np.int32(bs), count, cols, vals,
-                               position, blocks, nonzero, bad))
+    normal_ptr = np.uint64(0)
+    if normals is not None:
+        if np.shape(normals) != (rows, 3):
+            raise ValueError("Expected three normal components per marker")
+        normal_ptr = cp.ascontiguousarray(cp.asarray(normals, dtype=cp.float64))
+    from .ib_normal_gpu import NORMAL_MATRIX_BUDGET, build_pattern
+    # Use the same checked neighbour counts for a bounded stage-density normal matrix.
+    # Every row has a diagonal, so this lower bound can reject oversize surfaces early.
+    counts = (cp.zeros(rows + 1, cp.int32) if normals is not None and
+              16*rows + 4 <= NORMAL_MATRIX_BUDGET else None)
+    for first in range(0, rows, capacity):
+        n = min(capacity, rows - first)
+        grid = ((n + 127) // 128,)
+        window = (np.int32(first), np.int32(n), np.int32(maxk))
+        gram_rows((n,) if parallel_anchor else grid, (128,), window + (I.indptr, I.indices, I.data, IT.indptr, IT.indices,
+                                         IT.data, count, cols, vals, overflow))
+        if counts is not None:
+            counts[first+1:first+n+1] = count[:n]
+        gram_blocks(grid, (128,), window + (np.int32(bs), count, cols, vals, normal_ptr,
+                                            position, blocks, nonzero, bad))
+    if int(overflow.get()[0]):
+        return I, None, None
     size = rows - (number - 1) * bs
     if size < bs:
         padding = cp.arange(size, bs)
@@ -270,6 +307,15 @@ def device_root_preparation(cp, interpolation, active_coordinates, *, block_size
     padded = cp.concatenate((order, cp.zeros(number * bs - rows, dtype=cp.int64)))
     valid = (cp.arange(number * bs) < rows).reshape(number, bs, 1)
     prepared = DevicePrincipalBlocks(blocks, order, padded.reshape(number, bs), valid, position, bs, number, storage)
+    # Host and device delta builders both supply sorted, duplicate-free interpolation rows.
+    # Check sortedness for external callers before using an intersection of the rows.
+    prepared.normal_pattern = None
+    if counts is not None and I.has_canonical_format:
+        if parallel_anchor:
+            from .ib_gram_anchor import compact_pattern
+            prepared.normal_pattern = compact_pattern(cp, I, IT, counts, maxk, NORMAL_MATRIX_BUDGET)
+        else:
+            prepared.normal_pattern = build_pattern(cp, I, IT, counts)
     return I, prepared, int(nonzero.get()[0])
 
 

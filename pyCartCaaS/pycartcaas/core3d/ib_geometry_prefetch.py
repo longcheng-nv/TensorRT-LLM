@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import math
 import numpy as np
 
-from .ib import build_delta_operators, rotation_matrix
+from .ib import body_group_pose, build_delta_operators, rotation_matrix
 
 
 @dataclass(frozen=True)
@@ -33,9 +33,27 @@ class PoseInputs:
     # max_block_bytes, mirror). The same pure NumPy/SciPy steps the root otherwise runs on
     # its main thread (Gram, diagonal check, Morton order, principal geometry blocks).
     root_prepare: tuple | None = None
-    # Opt-in with gpu_projection: a nonroot rank whose slab cannot hold any support cell
+    # IB-8 (opt-in with gpu_projection): a nonroot rank whose slab cannot hold any support cell
     # skips the global delta operators it never uses (see _lite_pose).
     lite_without_support: bool = False
+    # Several rigid bodies: ((marker_indices, omega, center, translation), ...), read-only arrays;
+    # None = the single rigid motion given by center/omega/translation.
+    bodies: tuple | None = None
+    local_spacing: tuple | None = None
+    local_normal_slab: bool = False
+
+
+def pose_geometry(inputs, time):
+    """Rigid pose (points, normals, wall velocity) described by a PoseInputs snapshot."""
+    if inputs.bodies is not None:
+        return body_group_pose(inputs.points, inputs.normals, inputs.bodies, time)
+    rotation = rotation_matrix(inputs.omega, time)
+    radius = (inputs.points - inputs.center) @ rotation.T
+    center = inputs.center + inputs.translation * time
+    points = radius + center
+    normals = inputs.normals @ rotation.T
+    velocity = np.cross(inputs.omega, radius) + inputs.translation
+    return points, normals, velocity
 
 
 def _root_preparation(operators, normals, ns_flag, dense_limit, block_size, max_block_bytes, mirror):
@@ -51,7 +69,7 @@ def _root_preparation(operators, normals, ns_flag, dense_limit, block_size, max_
     if np.any(matrix.diagonal() <= 0):
         raise ValueError("The influence matrix has a nonpositive diagonal")
     blocks = None
-    if ns_flag and count > dense_limit:
+    if count > dense_limit:
         from .ib_root_gpu import _morton_order
         from .ib_root_gpu_blocks import interpolation_csr, principal_blocks_from_matrix
         interpolation = interpolation_csr(operators.interpolation)
@@ -61,12 +79,17 @@ def _root_preparation(operators, normals, ns_flag, dense_limit, block_size, max_
     return {"matrix": matrix, "blocks": blocks}
 
 
-def _support_z_bounds(points, axis, distribution_flag):
+def _support_z_bounds(points, axis, distribution_flag, local_spacing=None):
     """Lowest/highest z cell any marker's delta window keeps: build_delta_operators' z axis
     arithmetic exactly, so every active cell lies inside (a conservative bound)."""
     from .ib import _SUPPORT
     from ..core2d.ib import distribution_1d
     support = _SUPPORT[distribution_flag]
+    if local_spacing is not None:
+        reach = support * local_spacing[2]
+        lower, upper = points[:,2].min()-reach, points[:,2].max()+reach
+        tol = 16*np.finfo(float).eps * max(1.,abs(lower),abs(upper))
+        return (int(np.searchsorted(axis,lower-tol)), int(np.searchsorted(axis,upper+tol,side="right"))-1)
     h = float(np.diff(axis)[0])
     width = math.ceil(2*support)+1
     coordinate = (points[:,2]-axis[0])/h
@@ -80,7 +103,7 @@ def _lite_pose(inputs, points, normals, velocity):
     """Pose of a nonroot rank owning no support cell: everything its apply reads (marker
     geometry, empty local support, cell/surface volumes), none of the global operators."""
     from scipy import sparse
-    spacing = [float(np.diff(np.asarray(axis, dtype=np.float64))[0]) for axis in inputs.axes]
+    spacing = inputs.local_spacing or [float(np.diff(np.asarray(axis, dtype=np.float64))[0]) for axis in inputs.axes]
     cell_volume = float(np.prod(spacing))
     operators = LiteOperators(cell_volume, np.asarray(inputs.areas, dtype=np.float64)*np.cbrt(cell_volume))
     count = len(points)
@@ -94,36 +117,85 @@ def _lite_pose(inputs, points, normals, velocity):
 
 @dataclass(frozen=True)
 class LiteOperators:
-    """The two operator constants a support-free nonroot rank reads (same values as the
-    full DeltaOperators3D: cell volume prod(h), surface volumes area*cbrt(cell volume))."""
+    """Operator constants and owned cell IDs needed for a nonroot device projection."""
     cell_volume: float
     surface_volumes: np.ndarray
     active_indices: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
+
+
+def owned_marker_rows(points, z, flag, periodic_axes, local_spacing, start, stop, *, z_spacing=None):
+    """Conservative candidates for a delta window touching the owned z slab."""
+    from .ib import _SUPPORT
+    if 'z' in periodic_axes:
+        rows = np.arange(len(points))
+    else:
+        if z_spacing is None:
+            z_spacing = local_spacing[2] if local_spacing is not None else z[1] - z[0]
+        reach = (_SUPPORT[flag] + 1) * z_spacing
+        rows = np.flatnonzero((points[:, 2] >= z[start] - reach) & (points[:, 2] <= z[stop - 1] + reach))
+    return rows
+
+
+def owned_delta_stencil(points, axes, flag, periodic_axes, local_spacing, start, stop, *, z_spacing=None):
+    """Return candidate marker IDs, owned global cell IDs, interpolation and coordinates."""
+    rows = owned_marker_rows(points, axes[2], flag, periodic_axes, local_spacing, start, stop, z_spacing=z_spacing)
+    if not len(rows):
+        return None
+    ops = build_delta_operators(points[rows], axes, np.ones(len(rows)), distribution_flag=flag,
+                                periodic_axes=periodic_axes, local_spacing=local_spacing)
+    plane = len(axes[0]) * len(axes[1])
+    first, last = np.searchsorted(ops.active_indices, (start*plane, stop*plane))
+    if first == last:
+        return None
+    return rows, ops.active_indices[first:last], ops.interpolation[:, first:last], ops.active_coordinates[first:last]
+
+
+def _local_normal_pose(inputs, points, normals, velocity):
+    """Construct just this rank's rows of I.T, in the root's global marker order."""
+    from scipy import sparse
+    pose = _lite_pose(inputs, points, normals, velocity)
+    start = inputs.owned_z_start
+    slab = owned_delta_stencil(points, inputs.axes, inputs.distribution_flag, inputs.periodic_axes,
+                              inputs.local_spacing, start, start + inputs.local_shape[0])
+    if slab is None:
+        return pose
+    rows, active, matrix, _ = slab
+    # Insert empty marker rows without changing any stored FP64 entry or column order.
+    indptr = np.zeros(len(points) + 1, dtype=matrix.indptr.dtype)
+    indptr[rows + 1] = np.diff(matrix.indptr)
+    np.cumsum(indptr, out=indptr)
+    local = sparse.csr_matrix((matrix.data, matrix.indices, indptr), shape=(len(points), len(active)))
+    plane = inputs.local_shape[1] * inputs.local_shape[2]
+    owned = active - start*plane
+    constants = pose["operators"]
+    pose.update(operators=LiteOperators(constants.cell_volume, constants.surface_volumes, active),
+                _local_positions=np.arange(len(active), dtype=np.intp), local_interpolation=local,
+                _local_transpose=local.T.tocsr(), local_active_indices=owned,
+                _local_zyx=np.unravel_index(owned, inputs.local_shape))
+    return pose
 
 
 def prepare_pose(inputs, time, geometry=None):
     if not math.isfinite(time):
         raise ValueError("Boundary time must be finite")
     if geometry is None:
-        rotation = rotation_matrix(inputs.omega, time)
-        radius = (inputs.points - inputs.center) @ rotation.T
-        center = inputs.center + inputs.translation * time
-        points = radius + center
-        normals = inputs.normals @ rotation.T
-        velocity = np.cross(inputs.omega, radius) + inputs.translation
+        points, normals, velocity = pose_geometry(inputs, time)
     else:
         points, normals, velocity = geometry
+    if inputs.local_normal_slab and 'z' not in inputs.periodic_axes:
+        return _local_normal_pose(inputs, points, normals, velocity)
     if inputs.lite_without_support and inputs.root_prepare is None and 'z' not in inputs.periodic_axes:
-        bounds = _support_z_bounds(points, np.asarray(inputs.axes[2], dtype=np.float64), inputs.distribution_flag)
+        bounds = _support_z_bounds(points, np.asarray(inputs.axes[2], dtype=np.float64), inputs.distribution_flag,inputs.local_spacing)
         stop = inputs.owned_z_start + inputs.local_shape[0]
         if bounds is not None and (bounds[1] < inputs.owned_z_start or bounds[0] >= stop):
             return _lite_pose(inputs, points, normals, velocity)
+    options = {} if inputs.local_spacing is None else {"local_spacing":inputs.local_spacing}
     operators = build_delta_operators(points, inputs.axes, inputs.areas,
-        distribution_flag=inputs.distribution_flag, periodic_axes=inputs.periodic_axes)
+        distribution_flag=inputs.distribution_flag, periodic_axes=inputs.periodic_axes,**options)
     plane = operators.shape[1] * operators.shape[2]
     # Active global cells are sorted/unique. Every owned z slab is therefore
-    # one contiguous compact-column interval: two binary searches per rank
-    # give exactly the ascending column positions a full boolean scan selects.
+    # one contiguous compact-column interval; avoid two full boolean scans per
+    # rank while retaining exactly the original ascending column positions.
     rank_positions = []
     for start, stop in inputs.owned_ranges:
         first, last = np.searchsorted(operators.active_indices, (start*plane, stop*plane))

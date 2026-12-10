@@ -50,6 +50,20 @@ def test_sparse_blocks_budget_and_limit_are_guarded():
     assert p['execution_fingerprint'] != plan_resources(dense, 2, measure_surface=True)['execution_fingerprint']
 
 
+def test_per_body_gpu_preparation_reserves_each_possible_root():
+    s = case()
+    geometry, omega = s.pop('geometry'), s.pop('omega')
+    s['bodies'] = [dict(name=name, geometry=dict(geometry, center=[0., 0., z]), omega=omega,
+                        rotation_center=[0., 0., z]) for name, z in [('front', -.8), ('rear', .8)]]
+    s.update(ib_root='per_body', ib_gpu_projection=True, ib_root_gpu_dense_limit=10, ib_root_gpu_block_size=32)
+    p = plan_resources(s, 2, measure_surface=True)
+    surface = p['surface']
+    assert 0 < surface['root_gpu_gram_row_workspace_bytes'] <= 64 * 1024**2
+    assert surface['root_gpu_per_group_dense_workspace_envelope_bytes'] > 0
+    assert all(rank['components_bytes']['root_gpu_surface_solver_envelope'] == surface['root_gpu_peak_envelope_bytes']
+               for rank in p['per_rank'])
+
+
 @pytest.mark.parametrize('change', [dict(ib_root_gpu_dense_limit=True),
     dict(ib_root_gpu_block_size=0), dict(ib_root_gpu_max_block_bytes=1.5),
     dict(ib_root_gpu_graph_batch_size=1), dict(ib_root_gpu_graph_batch_size=8),

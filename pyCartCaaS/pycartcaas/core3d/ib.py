@@ -52,6 +52,62 @@ def rotation_matrix(omega, time: float) -> np.ndarray:
     return np.eye(3) + math.sin(angle)*cross + (1-math.cos(angle))*(cross@cross)
 
 
+def rigid_motion(points, normals, omega, center, translation, time):
+    """Points, normals and wall velocity of one rigid body at ``time``.
+
+    Rotation about ``center`` with the constant angular velocity ``omega`` and
+    translation ``translation*time``. These are the single-body expressions of
+    ``ImmersedBoundary3D.geometry`` in the same order.
+    """
+    rotation = rotation_matrix(omega, time)
+    radius = (points - center) @ rotation.T
+    moved_center = center + translation * time
+    return radius + moved_center, normals @ rotation.T, np.cross(omega, radius) + translation
+
+
+def body_group_pose(points, normals, groups, time):
+    """Pose of several rigid bodies: ``groups`` holds ``(marker_indices, omega, center, translation)``
+    per body; every marker belongs to exactly one body."""
+    out_points, out_normals = np.empty_like(points), np.empty_like(normals)
+    velocity = np.empty_like(points)
+    for indices, omega, center, translation in groups:
+        p, n, v = rigid_motion(points[indices], normals[indices], omega, center, translation, time)
+        out_points[indices], out_normals[indices], velocity[indices] = p, n, v
+    return out_points, out_normals, velocity
+
+
+def _readonly(array, dtype):
+    out = np.array(array, dtype=dtype, copy=True)
+    out.flags.writeable = False
+    return out
+
+
+def marker_body_ids(mesh, quadrature, count, body_vertex_ids=None):
+    """Body index of every marker, from per-vertex ids or ``mesh.metadata['bodies']`` ranges."""
+    vertices = getattr(mesh, "vertices", None)
+    if body_vertex_ids is None and quadrature == 'vertex' and hasattr(mesh,'wall_marker_ids'):
+        body_vertex_ids = mesh.wall_marker_ids
+    if body_vertex_ids is None:
+        ranges = getattr(mesh, "metadata", {}).get("bodies")
+        if not ranges or vertices is None:
+            raise ValueError("bodies need body_vertex_ids or a mesh with metadata['bodies'] vertex ranges")
+        body_vertex_ids = np.full(len(vertices), -1, dtype=np.int64)
+        for k, entry in enumerate(ranges):
+            body_vertex_ids[int(entry["vertex_start"]):int(entry["vertex_stop"])] = k
+    ids = np.asarray(body_vertex_ids)
+    if ids.ndim != 1 or not np.issubdtype(ids.dtype, np.integer):
+        raise ValueError("body_vertex_ids must be a one-dimensional integer array")
+    if quadrature == "vertex":
+        if len(ids) != count:
+            raise ValueError("body_vertex_ids must give one body index per surface vertex")
+        return ids.astype(np.int64)
+    faces = np.asarray(getattr(mesh, "faces"))
+    per_face = ids[faces]
+    if np.any(per_face != per_face[:, :1]):
+        raise ValueError("a surface triangle joins vertices of different bodies")
+    return per_face[:, 0].astype(np.int64)
+
+
 @dataclass
 class DeltaOperators3D:
     """Compact operators; columns index ``active_indices``.
@@ -133,14 +189,8 @@ def _support_columns(indices, weights, nonzero, shape):
     return active.astype(np.int64, copy=False), compact
 
 
-def build_delta_operators(points, axes, areas, *, distribution_flag: int = 105,
-                          periodic_axes=()) -> DeltaOperators3D:
-    """Assemble tensor-product compact delta operators on a uniform xyz grid.
-
-    Unsupported truncated support is rejected rather than renormalized.  A
-    periodic axis wraps compact indices; all other axes need the complete
-    delta support inside the supplied grid.  No full-grid dense matrix exists.
-    """
+def delta_axis_weights(points, axes, areas, distribution_flag, periodic_axes, local_spacing):
+    """Validate marker supports and compute the reference 1-D weights on each physical axis."""
     if distribution_flag not in _SUPPORT:
         raise ValueError(f"Unsupported distribution_flag {distribution_flag}")
     pts = np.asarray(points, dtype=np.float64)
@@ -153,17 +203,40 @@ def build_delta_operators(points, axes, areas, *, distribution_flag: int = 105,
     if len(xyz) != 3:
         raise ValueError("axes must contain x,y,z arrays")
     spacing = []
-    for axis in xyz:
+    coordinate_axes=[]
+    for dim,axis in enumerate(xyz):
         if axis.ndim != 1 or len(axis) < 6 or not np.isfinite(axis).all():
             raise ValueError("IB axes must be finite one-dimensional arrays with >=6 cells")
         steps = np.diff(axis)
-        if steps[0] <= 0 or not np.allclose(steps,steps[0],rtol=1e-10,atol=1e-13):
-            raise ValueError("The 3D reference IB requires uniform increasing xyz axes")
-        spacing.append(float(steps[0]))
+        regular=np.allclose(steps,steps[0],rtol=1e-10,atol=1e-13)
+        if np.any(steps<=0) or (not regular and local_spacing is None):
+            raise ValueError("The 3D reference IB requires uniform increasing xyz axes or an explicit wall-refined plateau")
+        h=float(steps[0] if local_spacing is None else local_spacing[dim])
+        coordinate_axes.append(None if regular and np.isclose(h,steps[0],rtol=1e-10,atol=1e-13) else axis)
+        spacing.append(h)
     if any(name not in ("x","y","z") for name in periodic_axes):
         raise ValueError("periodic_axes must contain x,y,z")
+    if distribution_flag == 3 and not periodic_axes:
+        from ..core2d.ib import _libm_helper
+        lib = _libm_helper()
+        if lib is not None and hasattr(lib, "pcc_delta3_axis"):
+            points_c = np.ascontiguousarray(pts)
+            indices, weights = [], []
+            for dim, axis in enumerate(xyz):
+                axis_c = np.ascontiguousarray(axis)
+                ind = np.empty((len(pts), 4), dtype=np.int64)
+                phi = np.empty(ind.shape, dtype=np.float64)
+                ok = lib.pcc_delta3_axis(points_c.ctypes.data_as(lib.pointer), len(pts), dim,
+                                         axis_c.ctypes.data_as(lib.pointer), len(axis), spacing[dim],
+                                         coordinate_axes[dim] is not None, ind.ctypes.data_as(lib.index_pointer),
+                                         phi.ctypes.data_as(lib.pointer))
+                if not ok:
+                    break  # The reference path reports the first offending axis and marker.
+                indices.append(ind)
+                weights.append(phi)
+            else:
+                return xyz, spacing, indices, weights
     support = _SUPPORT[distribution_flag]
-    nx, ny, nz = map(len,xyz)
     # Vectorize over markers as well as compact support.  A fixed window can
     # contain one extra endpoint; its zero phi is discarded below.  Remaining
     # entries retain the scalar implementation's marker,z,y,x flatten order
@@ -172,12 +245,25 @@ def build_delta_operators(points, axes, areas, *, distribution_flag: int = 105,
     offsets = np.arange(width,dtype=np.int64)
     indices, weights = [], []
     for dim,(axis,h,name) in enumerate(zip(xyz,spacing,("x","y","z"))):
-        coordinate = (pts[:,dim]-axis[0])/h
+        if coordinate_axes[dim] is None:
+            coordinate = (pts[:,dim]-axis[0])/h
+        else:
+            first=axis[0]-.5*(axis[1]-axis[0])
+            length=axis[-1]+.5*(axis[-1]-axis[-2])-first
+            turns=np.floor((pts[:,dim]-first)/length) if name in periodic_axes else np.zeros(len(pts))
+            physical=pts[:,dim]-turns*length
+            base=np.clip(np.searchsorted(axis,physical,side="right")-1,0,len(axis)-2)
+            coordinate=base+(physical-axis[base])/h+turns*len(axis)
         if not np.isfinite(coordinate).all() or np.any(np.abs(coordinate)>np.iinfo(np.int64).max//2):
             raise ValueError("Boundary coordinates exceed the supported grid-index range")
         ind = np.ceil(coordinate-support).astype(np.int64)[:,None]+offsets[None,:]
         phi = distribution_1d(np.abs(ind-coordinate[:,None]),distribution_flag)
         keep = phi > 1e-15
+        if coordinate_axes[dim] is not None:
+            actual=axis[ind % len(axis)]+np.floor_divide(ind,len(axis))*length
+            expected=pts[:,dim,None]+(ind-coordinate[:,None])*h
+            if np.any(keep & (abs(actual-expected)>1e-8*h)):
+                raise ValueError(f"IB delta support on {name} leaves its uniform fine plateau")
         if name in periodic_axes:
             ind = ind % len(axis)
         else:
@@ -187,7 +273,21 @@ def build_delta_operators(points, axes, areas, *, distribution_flag: int = 105,
                 raise ValueError(f"Boundary point {row} delta support crosses the {name} grid edge; enlarge the domain")
         indices.append(ind)
         weights.append(np.where(keep,phi,0.))
-    iz,iy,ix = indices[2][:,:,None,None],indices[1][:,None,:,None],indices[0][:,None,None,:]
+    return xyz, spacing, indices, weights
+
+
+def build_delta_operators(points, axes, areas, *, distribution_flag: int = 105,
+                          periodic_axes=(),local_spacing=None) -> DeltaOperators3D:
+    """Assemble tensor-product compact delta operators on a uniform xyz grid.
+
+    Unsupported truncated support is rejected rather than renormalized.  A
+    periodic axis wraps compact indices; all other axes need the complete
+    delta support inside the supplied grid.  No full-grid dense matrix exists.
+    """
+    xyz, spacing, indices, weights = delta_axis_weights(points, axes, areas, distribution_flag, periodic_axes, local_spacing)
+    nx, ny, nz = map(len, xyz)
+    pts = np.asarray(points)
+    darea = np.asarray(areas, dtype=np.float64)
     weight = weights[2][:,:,None,None]*weights[1][:,None,:,None]*weights[0][:,None,None,:]
     nonzero = weight>0
     values = weight[nonzero]
@@ -245,19 +345,45 @@ class ImmersedBoundary3D:
     preserves pressure/internal energy during forcing, as in the thesis and
     2D code.  ``work_rate`` records that increment separately from surface
     force dotted with wall velocity; they need not agree for a smeared wall.
+
+    Several rigid bodies (e.g. the rows of a multi-row rotor) are given by
+    ``bodies``: one mapping per body with ``omega``, ``rotation_center``,
+    optional ``translation_velocity`` and ``name``. Every marker follows its
+    own body's rigid motion; ``body_vertex_ids`` (one index per mesh vertex)
+    or ``mesh.metadata['bodies']`` vertex ranges assign markers to bodies.
+    All markers still form one coupled influence system. Diagnostics add
+    ``body_force``/``body_torque`` (per body, torque about its own centre);
+    the total ``force``/``torque`` keep their meaning, the torque taken about
+    ``rotation_center`` (default: the first body's centre) moving with the
+    first body's translation.
     """
     def __init__(self, mesh: Any, axes, *, ns_flag: int = 1, omega=(0.,0.,0.),
                  rotation_center=None, translation_velocity=(0.,0.,0.),
                  distribution_flag: int = 105, tolerance: float = 1e-9,
                  max_iterations: int = 5000, linear_solver: str = "direct",
                  quadrature: str = "vertex", periodic_axes=(),density_mode: str = "momentum",
-                 solve_device: str | None = None):
+                 solve_device: str | None = None, bodies=None, body_vertex_ids=None, wall_model=None,
+                 wall_velocity_function=None,local_spacing=None):
         if ns_flag not in (0,1):
             raise ValueError("ns_flag must be 0 (Euler normal slip) or 1 (N-S no slip)")
+        if wall_model is not None and (ns_flag != 1 or linear_solver == "torch_exact"):
+            raise ValueError("a wall model needs ns_flag=1 and a direct / cg / torch / torch_resident solver "
+                             "(not torch_exact)")
+        # WMLES (core3d/wall_model.py): no-penetration constraint plus an explicit wall-model shear stress.
+        self.wall_model = wall_model
+        if local_spacing is not None:
+            local_spacing = tuple(float(h) for h in local_spacing)
+            if len(local_spacing) != 3 or not all(np.isfinite(h) and h > 0 for h in local_spacing):
+                raise ValueError("local_spacing requires three positive physical cell widths")
+        self.local_spacing=local_spacing
+        # Optional prescribed marker velocity f(time) -> (M, 3) replacing the rigid-motion wall velocity at every
+        # projection (e.g. the transpiration condition of a small-amplitude vibrating surface held at its mean
+        # position: the operators and their factorisations stay fixed). Requires a stationary body.
+        self.wall_velocity_function = wall_velocity_function
         if not 0 < tolerance < 1 or max_iterations < 1:
             raise ValueError("A positive solver tolerance <1 and iteration budget are required")
-        if linear_solver not in ("direct","cg","torch","torch_exact"):
-            raise ValueError("linear_solver must be direct, cg, torch or torch_exact")
+        if linear_solver not in ("direct","cg","torch","torch_exact","torch_resident"):
+            raise ValueError("linear_solver must be direct, cg, torch, torch_exact or torch_resident")
         if density_mode not in ("momentum","exact"):
             raise ValueError("density_mode must be momentum or exact")
         if linear_solver=="torch_exact" and density_mode!="exact":
@@ -278,6 +404,16 @@ class ImmersedBoundary3D:
         self.reference_normals /= nlength[:,None]
         self.axes = tuple(np.asarray(a,dtype=np.float64) for a in axes)
         metadata = getattr(mesh,"metadata",{})
+        self.body_groups = None
+        self.body_names = None
+        if bodies is not None:
+            self._init_bodies(mesh, bodies, body_vertex_ids, quadrature, omega, rotation_center, translation_velocity)
+            if rotation_center is None:
+                rotation_center = self.body_groups[0][2]
+            # The total torque's reference point moves with the first body (as for a single body).
+            translation_velocity = self.body_groups[0][3]
+        elif body_vertex_ids is not None:
+            raise ValueError("body_vertex_ids requires bodies")
         self.rotation_center = self._vector(rotation_center if rotation_center is not None else metadata.get("center",(0.,0.,0.)),"rotation_center")
         self.omega = self._vector(omega,"omega")
         self.translation_velocity = self._vector(translation_velocity,"translation_velocity")
@@ -289,12 +425,20 @@ class ImmersedBoundary3D:
         self.periodic_axes = tuple(periodic_axes)
         self.quadrature = quadrature
         self.moving = bool(np.any(self.omega) or np.any(self.translation_velocity))
+        if self.body_groups is not None:
+            self.moving = any(bool(np.any(omega_) or np.any(translation_)) for _, omega_, _, translation_ in self.body_groups)
+        if wall_velocity_function is not None and (np.any(self.omega) or np.any(self.translation_velocity)
+                                                   or self.body_groups is not None and any(
+                                                       np.any(g[1]) or np.any(g[3]) for g in self.body_groups)):
+            raise ValueError("wall_velocity_function requires a stationary body (fixed markers)")
         self._operator_time = None
         self._factor = None
         self._torch_solver = None
         self._torch_solver_device = None
         self._torch_exact_projector = None
         self._torch_exact_projector_device = None
+        self._torch_resident = None
+        self._torch_resident_device = None
         self._operator_cache = OrderedDict()
         self.operator_builds = 0
         self.factorizations = 0
@@ -310,10 +454,51 @@ class ImmersedBoundary3D:
             raise ValueError(f"{name} must contain three finite coordinates")
         return out.copy()
 
+    def _init_bodies(self, mesh, bodies, body_vertex_ids, quadrature, omega, rotation_center, translation_velocity):
+        """Validate the per-body rigid motions and assign every marker to one body."""
+        if isinstance(bodies, (dict, str)) or len(bodies) < 1:
+            raise ValueError("bodies must be a nonempty sequence of rigid-body motions")
+        if np.any(np.asarray(omega, dtype=float)) or np.any(np.asarray(translation_velocity, dtype=float)):
+            raise ValueError("give the motion either by omega/translation_velocity or by bodies, not both")
+        ids = marker_body_ids(mesh, quadrature, len(self.reference_points), body_vertex_ids)
+        if len(ids) != len(self.reference_points):
+            raise ValueError("every marker needs one body index")
+        if ids.size and (ids.min() < 0 or ids.max() >= len(bodies)):
+            raise ValueError("body index out of range: every marker must belong to one listed body")
+        groups, names = [], []
+        for k, body in enumerate(bodies):
+            if not isinstance(body, dict):
+                raise ValueError("each body must be a mapping with omega and rotation_center")
+            name = str(body.get("name", f"body{k}"))
+            indices = np.flatnonzero(ids == k)
+            if not len(indices):
+                raise ValueError(f"body {name!r} has no surface markers")
+            vectors = [self._vector(body.get(key, (0., 0., 0.)), f"bodies[{k}].{key}")
+                       for key in ("omega", "rotation_center", "translation_velocity")]
+            groups.append((_readonly(indices, np.intp), *(_readonly(v, np.float64) for v in vectors)))
+            names.append(name)
+        if len(set(names)) != len(names):
+            raise ValueError("body names must be unique")
+        self.body_groups = tuple(groups)
+        self.body_names = tuple(names)
+
+    def body_loads(self, point_impulse, points, dt, time):
+        """Force and torque on every body (torque about its own moving centre) from the
+        integrated marker impulses ``point_impulse`` applied to the fluid during ``dt``."""
+        forces, torques = [], []
+        for indices, omega, center, translation in self.body_groups:
+            moved = center + translation * time
+            impulse = point_impulse[indices]
+            forces.append((-impulse.sum(axis=0) / dt).tolist())
+            torques.append((-np.cross(points[indices] - moved, impulse).sum(axis=0) / dt).tolist())
+        return forces, torques
+
     def geometry(self,time):
         """Return surface points, outward/unit normals and rigid wall velocity."""
         if not math.isfinite(time):
             raise ValueError("Boundary time must be finite")
+        if self.body_groups is not None:
+            return body_group_pose(self.reference_points, self.reference_normals, self.body_groups, time)
         rotation = rotation_matrix(self.omega,time)
         radius = (self.reference_points-self.rotation_center) @ rotation.T
         center = self.rotation_center+self.translation_velocity*time
@@ -326,11 +511,29 @@ class ImmersedBoundary3D:
     geometry_at = geometry
 
     def maximum_wall_speed(self,time=0.):
+        if self.wall_velocity_function is not None:
+            # prescribed (transpiration) velocities move no marker: no convective time-step limit
+            return 0.0
         return float(np.linalg.norm(self.geometry(time)[2],axis=1).max())
 
     @property
     def max_wall_speed(self):
         return self.maximum_wall_speed(0.)
+
+    def on_grid(self, axes, local_spacing, time, config):
+        """Rebuild sparse fluid operators at the current pose without modifying the previous grid."""
+        from copy import copy
+        from collections import OrderedDict
+        new=copy(self)
+        new.axes=tuple(np.asarray(a,dtype=float) for a in axes)
+        new.local_spacing=local_spacing
+        if self.wall_model is not None:
+            new.wall_model=copy(self.wall_model)
+            new.wall_model.config=config
+        new._operator_time=None
+        new._operator_cache=OrderedDict()
+        new._update_operators(time)
+        return new
 
     def _update_operators(self,time):
         if self._operator_time is not None and (not self.moving or time == self._operator_time):
@@ -345,11 +548,24 @@ class ImmersedBoundary3D:
         self.points,self.normals,self.wall_velocity = self.geometry(time)
         self.operators = build_delta_operators(self.points,self.axes,self.areas,
                                              distribution_flag=self.distribution_flag,
-                                             periodic_axes=self.periodic_axes)
+                                             periodic_axes=self.periodic_axes,local_spacing=self.local_spacing)
         self.interpolation = self.operators.interpolation
         self.spreading = self.operators.spreading
         gram = self.operators.gram
-        if self.ns_flag:
+        if self.wall_model is not None:
+            wm = self.wall_model
+            half = _SUPPORT[self.distribution_flag] * max(float(a[1] - a[0]) for a in self.axes)
+            if self.local_spacing is not None:
+                half=(_SUPPORT[self.distribution_flag]*(np.abs(self.normals)@np.asarray(self.local_spacing)))[:,None]
+            self.probe_operators = build_delta_operators(wm.probe_points(self.points, self.normals), self.axes,
+                                                         np.ones(len(self.points)),
+                                                         distribution_flag=self.distribution_flag,
+                                                         periodic_axes=self.periodic_axes,local_spacing=self.local_spacing)
+            self.stress_operators = build_delta_operators(wm.stress_points(self.points, self.normals, half),
+                                                          self.axes, self.areas,
+                                                          distribution_flag=self.distribution_flag,
+                                                          periodic_axes=self.periodic_axes,local_spacing=self.local_spacing)
+        if self.ns_flag and self.wall_model is None:
             self.matrix = gram
         else:
             self.matrix = sum(sparse.diags(self.normals[:,i])@gram@sparse.diags(self.normals[:,i]) for i in range(3)).tocsr()
@@ -361,6 +577,8 @@ class ImmersedBoundary3D:
         self._torch_solver_device = None
         self._torch_exact_projector = None
         self._torch_exact_projector_device = None
+        self._torch_resident = None
+        self._torch_resident_device = None
         self._operator_time = time
         self._torch_indices = {}
         self.operator_builds += 1
@@ -369,7 +587,9 @@ class ImmersedBoundary3D:
         # The bound keeps rotating-body memory independent of run duration.
         names=("points","normals","wall_velocity","operators","interpolation",
                "spreading","matrix","_factor","_torch_indices","_torch_solver","_torch_solver_device",
-               "_torch_exact_projector","_torch_exact_projector_device")
+               "_torch_exact_projector","_torch_exact_projector_device","_torch_resident","_torch_resident_device")
+        if self.wall_model is not None:
+            names=names+("probe_operators","stress_operators")
         self._operator_cache[time] = {name:getattr(self,name) for name in names}
         while len(self._operator_cache)>2:
             self._operator_cache.popitem(last=False)
@@ -424,6 +644,11 @@ class ImmersedBoundary3D:
         diagnostic.update(time=float(time),operator_builds=self.operator_builds,
             pose_density_factorizations=helper.factorizations,density_factorizations=self.factorizations,
             factorizations=self.factorizations)
+        if self.body_groups is not None:
+            # point_force is the marker impulse applied to the fluid divided by dt.
+            diagnostic["body_names"]=list(self.body_names)
+            diagnostic["body_force"],diagnostic["body_torque"]=self.body_loads(
+                np.asarray(point_force,dtype=np.float64),self.points,1.,time)
         self.last_point_force=point_force
         self.last_point_force_density=point_force/self.operators.surface_volumes[:,None]
         self.last_diagnostics=diagnostic
@@ -486,7 +711,7 @@ class ImmersedBoundary3D:
         I=self.interpolation
         transpose=self.operators.interpolation_transpose
         invrho=1/rho
-        if self.ns_flag:
+        if self.ns_flag and self.wall_model is None:
             def matvec(v):
                 return I@((transpose@v)*invrho)
         else:
@@ -520,7 +745,7 @@ class ImmersedBoundary3D:
         answer=np.column_stack(solutions)
         return (answer[:,0] if rhs.ndim==1 else answer),relative,iterations
 
-    def apply(self,q,dt: float,time: float):
+    def apply(self,q,dt: float,time: float,source_weight: float = 1.0):
         """Correct conservative ``q[5,nz,ny,nx]`` in place at physical ``time``.
 
         Returned force and torque act on the body, with signs opposite the
@@ -531,13 +756,24 @@ class ImmersedBoundary3D:
         if not math.isfinite(dt) or dt <= 0:
             raise ValueError("IB projection requires positive finite dt")
         self._update_operators(float(time))
+        if self.wall_velocity_function is not None:
+            velocity = np.asarray(self.wall_velocity_function(float(time)), dtype=np.float64)
+            if velocity.shape != self.points.shape or not np.isfinite(velocity).all():
+                raise ValueError("wall_velocity_function must return finite (marker_count, 3) velocities")
+            self.wall_velocity = velocity
         ops = self.operators
         if tuple(q.shape) != (5,)+ops.shape:
             raise ValueError(f"Expected q shape {(5,)+ops.shape}, got {tuple(q.shape)}")
         if self.linear_solver=="torch_exact":
             return self._apply_torch_exact(q,dt,float(time))
+        if self.linear_solver=="torch_resident":
+            return self._apply_torch_resident(q,dt,float(time),source_weight)
         is_torch = type(q).__module__.startswith("torch")
         self._active_solve_device=self.solve_device or (str(q.device) if is_torch else "cpu")
+        # The wall-model shear is an explicit source: inside an RK stage projection it acts over the stage
+        # increment source_weight * dt (Solver3D passes the SSPRK3 stage weights, 0 for the initial projection).
+        wall = (self._apply_wall_stress(q,dt*float(source_weight),float(time),is_torch)
+                if self.wall_model is not None else None)
         flat = q.reshape(5,-1)
         if is_torch:
             import torch
@@ -562,7 +798,7 @@ class ImmersedBoundary3D:
         else:
             mismatch = rho_boundary[:,None]*self.wall_velocity-momentum_boundary
             solve=self._solve
-        if self.ns_flag:
+        if self.ns_flag and self.wall_model is None:
             point_impulse_scaled,residual,iterations = solve(mismatch)
         else:
             normal_mismatch = np.einsum("ij,ij->i",mismatch,self.normals)
@@ -584,12 +820,17 @@ class ImmersedBoundary3D:
         normal_slip = np.einsum("ij,ij->i",slip,self.normals)
         measure = np.linalg.norm(slip,axis=1) if self.ns_flag else np.abs(normal_slip)
         point_impulse = point_impulse_scaled*ops.cell_volume
-        self.last_point_force = point_impulse/dt
-        self.last_point_force_density = self.last_point_force/ops.surface_volumes[:,None]
         grid_impulse = delta_momentum*ops.cell_volume
         force = -grid_impulse.sum(axis=0)/dt
         center = self.rotation_center+self.translation_velocity*time
         torque = -np.cross(ops.active_coordinates-center,grid_impulse).sum(axis=0)/dt
+        if wall is not None:
+            # The wall-model shear impulses act on the fluid too: they belong to the load on the body.
+            force = force-wall["grid_impulse"].sum(axis=0)/dt
+            torque = torque-np.cross(wall["coordinates"]-center,wall["grid_impulse"]).sum(axis=0)/dt
+            point_impulse = point_impulse+wall["point_impulse"]
+        self.last_point_force = point_impulse/dt
+        self.last_point_force_density = self.last_point_force/ops.surface_volumes[:,None]
         point_torque = -np.cross(self.points-center,point_impulse).sum(axis=0)/dt
         work_rate=float(np.sum(delta_energy)*ops.cell_volume/dt)
         surface_work_rate=float(np.sum(point_impulse*self.wall_velocity)/dt)
@@ -619,11 +860,88 @@ class ImmersedBoundary3D:
             "operator_builds":self.operator_builds,"factorizations":self.factorizations,
             "forcing_energy_convention":"preserve_internal_energy",
         }
+        if self.body_groups is not None:
+            diagnostics["body_names"] = list(self.body_names)
+            diagnostics["body_force"], diagnostics["body_torque"] = self.body_loads(point_impulse, self.points, dt, time)
+        if wall is not None:
+            diagnostics["wall_model"] = wall["diagnostics"]
+            diagnostics["force_balance_error"] = float(np.linalg.norm(
+                (grid_impulse.sum(axis=0)+wall["grid_impulse"].sum(axis=0))-point_impulse.sum(axis=0)))
         self.last_diagnostics = diagnostics
         return diagnostics
+
+    def _apply_torch_resident(self,q,dt,time,source_weight=1.0):
+        """Device-resident projection (core3d/ib_resident.py), one influence LU per pose and device."""
+        import torch
+        if not isinstance(q,torch.Tensor) or q.dtype!=torch.float64 or not q.is_contiguous():
+            raise ValueError("torch_resident requires a contiguous float64 Torch state")
+        key=str(q.device)
+        if self._torch_resident is None or self._torch_resident_device!=key:
+            from .ib_resident import TorchResidentIB
+            self._torch_resident=TorchResidentIB(self,q.device)
+            self._torch_resident_device=key
+            self.factorizations+=1
+            entry=self._operator_cache[self._operator_time]
+            entry["_torch_resident"]=self._torch_resident
+            entry["_torch_resident_device"]=key
+        diagnostics,point_force=self._torch_resident.apply(self,q,dt,time,source_weight)
+        diagnostics["factorizations"]=self.factorizations
+        if self.body_groups is not None:
+            diagnostics["body_names"]=list(self.body_names)
+            diagnostics["body_force"],diagnostics["body_torque"]=self.body_loads(point_force*dt,self.points,dt,time)
+        self.last_point_force=point_force
+        self.last_point_force_density=point_force/self.operators.surface_volumes[:,None]
+        self.last_diagnostics=diagnostics
+        return diagnostics
+
+    def _apply_wall_stress(self,q,dt,time,is_torch):
+        """Wall-model shear (core3d/wall_model.py): sample the LES state at the probe points, solve the law of the
+        wall, spread the tangential impulses -tau_w t dS dt into the fluid side (internal energy kept)."""
+        from .state import primitive
+        wm = self.wall_model
+        probe, stress = self.probe_operators, self.stress_operators
+        flat = q.reshape(5,-1)
+
+        def gather(indices):
+            if is_torch:
+                import torch
+                index = torch.as_tensor(indices,device=q.device,dtype=torch.long)
+                return index, flat[:,index].detach().cpu().numpy().astype(np.float64,copy=True)
+            return indices, np.asarray(flat[:,indices],dtype=np.float64).copy()
+
+        _, cells = gather(probe.active_indices)
+        rho_c, velocity_c, p_c = primitive(cells,wm.config.gamma)
+        if not np.isfinite(cells).all() or np.any(rho_c <= 0):
+            raise FloatingPointError("IB wall model: nonfinite state or nonpositive density at the probe cells")
+        temperature_c = wm.config.gamma*p_c/rho_c
+        rho_p = probe.interpolation@rho_c
+        velocity_p = probe.interpolation@velocity_c.T
+        temperature_p = probe.interpolation@temperature_c
+        tau, tangent, u_tau, yplus = wm.wall_stress(rho_p,velocity_p,temperature_p,self.normals,self.wall_velocity)
+        point_impulse = -(tau*self.areas*dt)[:,None]*tangent
+        index, active = gather(stress.active_indices)
+        momentum = active[1:4].T
+        delta = stress.interpolation_transpose@(point_impulse/stress.cell_volume)
+        new_momentum = momentum+delta
+        active[4] += (np.sum(new_momentum*new_momentum,axis=1)-np.sum(momentum*momentum,axis=1))/(2*active[0])
+        active[1:4] = new_momentum.T
+        if is_torch:
+            import torch
+            flat[:,index] = torch.as_tensor(active,device=q.device,dtype=q.dtype)
+        else:
+            flat[:,stress.active_indices] = active
+        speed = np.linalg.norm(velocity_p-self.wall_velocity-np.einsum("ij,ij->i",velocity_p-self.wall_velocity,
+                                                                            self.normals)[:,None]*self.normals,axis=1)
+        diagnostics = {"u_tau_mean":float(np.mean(u_tau)),"u_tau_max":float(np.max(u_tau)),
+                       "tau_w_mean":float(np.mean(tau)),"probe_yplus_mean":float(np.mean(yplus)),
+                       "probe_yplus_min":float(np.min(yplus)),"probe_speed_mean":float(np.mean(speed)),
+                       "height":wm.height}
+        return {"point_impulse":point_impulse,"grid_impulse":delta*stress.cell_volume,
+                "coordinates":stress.active_coordinates,"diagnostics":diagnostics}
 
     def diagnostics(self):
         return dict(self.last_diagnostics)
 
 
-__all__ = ["ImmersedBoundary3D","DeltaOperators3D","build_delta_operators","rotation_matrix"]
+__all__ = ["ImmersedBoundary3D","DeltaOperators3D","build_delta_operators","rotation_matrix",
+           "rigid_motion","body_group_pose","marker_body_ids"]

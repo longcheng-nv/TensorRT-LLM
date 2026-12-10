@@ -3,14 +3,14 @@
 No global Eulerian field is allocated or collected. Each rank holds only its
 owned slab and the replicated surface/compact-support geometry. Four values
 (rho and three momenta) per *active support cell* are sent to the group's root.
-Only that root owns a sparse geometry Gram/LU and solves the reference
+Only that root owns a sparse geometry Gram/LU and solves the original reference
 influence system. It broadcasts marker impulses; each rank spreads only to its
 owned cells and adds the exact kinetic-energy change locally.
 
-The default uses the root CPU sparse, matrix-free exact-density solver.
-Explicit ``linear_solver='root_gpu'`` instead uses a root-only bounded
+The default uses the existing root CPU sparse, matrix-free exact-density
+solver. Explicit ``linear_solver='root_gpu'`` instead uses a root-only bounded
 small dense Cholesky or large sparse PCG with spatial block preconditioning;
-the same unmodified density-weighted operator determines accepted solutions.
+the same original density-weighted operator determines accepted solutions.
 No surface-squared matrix is replicated across GPUs. Communication remains
 O(active-support + marker-count), not a volume collective. Moving geometry
 uses two cached poses. No regularization/fallback follows a failed solve.
@@ -21,16 +21,30 @@ import hashlib
 import json
 import math
 import weakref
+from dataclasses import dataclass
 
 import numpy as np
 from scipy import sparse
 
 from .ib import ImmersedBoundary3D, build_delta_operators
+from .nvtx import nvtx_range
 
 
 class _PredictorBad(Exception):
-    """Asynchronous early root projection: the deferred predictor check failed (the synchronous path returns
-    before projecting)."""
+    """Async IB-7a: the deferred predictor check failed (the original returns before projecting)."""
+
+
+@dataclass
+class _GPUStage:
+    q: object
+    early: dict | None
+    cache: dict | None = None
+    active: object = None
+    values: object = None
+    point_scaled: object = None
+    local_dm: object = None
+    payload: str | None = None
+    error: str = ""
 
 
 class DistributedImmersedBoundary3D(ImmersedBoundary3D):
@@ -79,8 +93,8 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         if self._backend not in ("gloo", "nccl"):
             raise ValueError("Distributed IB supports Gloo CPU or NCCL CUDA collectives")
         self._comm_device = torch.device("cuda", torch.cuda.current_device()) if self._backend == "nccl" else torch.device("cpu")
-        # Control collectives run in one fixed order with fixed types on every rank.
-        # Device fill avoids a fresh host-created CUDA tensor at every success check.
+        # All control collectives retain their original order and type. Device
+        # fill avoids a fresh host-created CUDA tensor at every success check.
         self._error_control = torch.empty(1, dtype=torch.int64, device=self._comm_device)
         self._text_length = torch.empty(1, dtype=torch.int64, device=self._comm_device)
         self._text_bytes = torch.empty(0, dtype=torch.uint8, device=self._comm_device)
@@ -164,7 +178,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
             raise ValueError("Owned z ranges must partition the global z axis exactly, without gaps or overlap")
         self.local_shape = (self.owned_z_stop - self.owned_z_start, len(axes[1]), len(axes[0]))
         if self._uses_root_gpu:
-            # The reference constructor owns geometry validation. GPU
+            # The reference constructor still owns geometry validation. GPU
             # execution is an explicit distributed override, not a fallback.
             kwargs = dict(kwargs,linear_solver="direct",solve_device=None)
         error = ""
@@ -194,6 +208,13 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
                       self.rotation_center, self.omega, self.translation_velocity):
             digest.update(np.ascontiguousarray(array, dtype=np.float64).tobytes())
             digest.update(str(array.shape).encode())
+        if self.body_groups is not None:
+            # Several rigid bodies: the marker assignment and every body's motion must agree too.
+            digest.update(repr(self.body_names).encode())
+            for indices, omega, center, translation in self.body_groups:
+                digest.update(np.ascontiguousarray(indices, dtype=np.int64).tobytes())
+                for array in (omega, center, translation):
+                    digest.update(np.ascontiguousarray(array, dtype=np.float64).tobytes())
         digest.update(repr((self.ns_flag, self.distribution_flag, self.periodic_axes,
                             self.density_mode, self.tolerance, self.max_iterations, self.linear_solver,
                             self.root_gpu_dense_limit,self.root_gpu_block_size,self.root_gpu_max_block_bytes,
@@ -249,9 +270,9 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
             raise RuntimeError(f"Distributed IB {phase} failed on rank {failed}: {message}")
 
     def _device_root_preparation(self):
-        """Device root preparation: the root builds the Gram, Morton order and principal blocks on the device
-        (gpu_projection, Navier-Stokes, large spatial-block strategy); same values as the host."""
-        return bool(getattr(self, "gpu_projection", False) and self._uses_root_gpu and self.ns_flag
+        """IB-9: the root builds the Gram, Morton order and principal blocks on the device
+        for the large spatial-block strategy, using the pose normals for a normal constraint."""
+        return bool(getattr(self, "gpu_projection", False) and self._uses_root_gpu
                     and len(self.reference_points) > self.root_gpu_dense_limit)
 
     def _pose_inputs(self):
@@ -263,7 +284,9 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         return PoseInputs(self.reference_points, self.reference_normals, self.areas, self.axes,
             self.rotation_center, self.omega, self.translation_velocity, self.distribution_flag,
             self.periodic_axes, tuple(self._owned_ranges), self.rank, self.owned_z_start, self.local_shape,
-            root_prepare, lite_without_support=bool(self.gpu_projection and self.rank != self.root))
+            root_prepare, lite_without_support=bool(self.gpu_projection and self.rank != self.root),
+            bodies=self.body_groups,local_spacing=self.local_spacing,
+            local_normal_slab=bool(self.gpu_projection and self.rank != self.root and not self.ns_flag))
 
     def _prefetch_inputs_unchanged(self):
         source = self._geometry_prefetch.inputs
@@ -271,6 +294,8 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
             (source.areas, self.areas), (source.center, self.rotation_center), (source.omega, self.omega),
             (source.translation, self.translation_velocity), *zip(source.axes, self.axes))
         return (len(self.axes) == 3 and all(old is new and not old.flags.writeable for old, new in arrays)
+            and source.bodies is self.body_groups
+            and source.local_spacing == self.local_spacing
             and source.distribution_flag == self.distribution_flag and source.periodic_axes == self.periodic_axes
             and source.owned_ranges == tuple(self._owned_ranges) and source.rank == self.rank
             and source.owned_z_start == self.owned_z_start and source.local_shape == self.local_shape)
@@ -280,7 +305,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
 
         Additional pending CPU poses are bounded by two. The active two-pose
         cache, GPU helpers, counters and collectives are main-thread-only.
-        Geometry failures are raised at the matching apply, as without prefetching.
+        Geometry failures are raised at the matching apply, as before.
         """
         if self._closed: raise RuntimeError("Distributed IB has been closed")
         if not self.geometry_prefetch: return
@@ -290,7 +315,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
             raise ValueError("IB prefetch requires finite time and positive finite dt")
         if not self._prefetch_inputs_unchanged():
             self._geometry_prefetch.prepare(())
-            return  # Reported in apply's collective geometry-error phase.
+            return  # Report in apply's original collective geometry-error phase.
         times = (float(time + dt), float(time + .5*dt)) if self.moving else ()
         self._geometry_prefetch.prepare(t for t in times if t not in self._operator_cache)
 
@@ -324,20 +349,28 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
                 setattr(self, name, value)
             self._operator_time = time
             return
-        prepared = self._geometry_prefetch.take(time) if self._geometry_prefetch is not None else None
-        if prepared is None: prepared = self._pose_builder()(self._pose_inputs(), time, self.geometry(time))
+        with nvtx_range("ib:pose_take"):
+            prepared = self._geometry_prefetch.take(time) if self._geometry_prefetch is not None else None
+        if prepared is None:
+            with nvtx_range("ib:pose_build"):
+                prepared = self._pose_builder()(self._pose_inputs(), time, self.geometry(time))
         if "_device_part" in prepared:
-            prepared = self._finish_device_pose(prepared, time)
-        self._commit_pose(time, prepared)
+            with nvtx_range("ib:pose_device"):
+                prepared = self._finish_device_pose(prepared, time)
+        with nvtx_range("ib:pose_commit"):
+            self._commit_pose(time, prepared)
 
     def _device_pose_enabled(self):
-        """Device pose (opt-in PCC_IB_ROOT_FAST=...,devpose): the root's pose operators are assembled on its GPU
+        """IB-10 (opt-in PCC_IB_ROOT_FAST=...,devpose): the root's pose operators are assembled on its GPU
         (ib_pose_gpu); the prefetch worker only builds the per-axis part. Same arrays as the CPU pose."""
         from .ib_root_gpu_graph import fast_options
-        return ("devpose" in fast_options() and self.rank == self.root and self._device_root_preparation()
+        return (self.ns_flag and self.local_spacing is None and "devpose" in fast_options() and self.rank == self.root and self._device_root_preparation()
                 and not self.periodic_axes)
 
     def _pose_builder(self):
+        if not self.ns_flag and not self.periodic_axes and self._device_root_preparation():
+            from .ib_pose_gpu import prepare_normal_pose
+            return prepare_normal_pose
         if self._device_pose_enabled():
             from .ib_pose_gpu import prepare_pose_part
             return prepare_pose_part
@@ -345,16 +378,16 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         return prepare_pose
 
     def _finish_device_pose(self, prepared, time):
-        """Device pose: assemble the per-axis part on the root's GPU (the prebuild side stream, so it overlaps the
-        fluid kernels; the compute stream waits for it). A pose outside the device path's scope is built on the CPU
-        instead."""
+        """IB-10: assemble the per-axis part on the root's GPU (the prebuild side stream, so it overlaps the fluid
+        kernels; the compute stream waits for it). A pose outside IB-10's scope is built on the CPU instead."""
         import cupy as cp
         from .ib_pose_gpu import finish_device_pose
+        from .ib_root_gpu_graph import ib_side_stream
         device = self._comm_device
         with cp.cuda.Device(device.index):
             side = getattr(self, "_prebuild_stream", None)
             if side is None:
-                side = self._prebuild_stream = cp.cuda.Stream(non_blocking=True)
+                side = self._prebuild_stream = ib_side_stream(cp)
             try:
                 with side:
                     full = finish_device_pose(cp, prepared, self._pose_inputs())
@@ -388,7 +421,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
                 block_layout(markers, self.root_gpu_block_size, self.root_gpu_max_block_bytes,
                              mirror=self.root_gpu_coalesced_blocks)
             if self._device_root_preparation():
-                matrix = None   # device root preparation: built (and its diagonal checked) by _root_helper
+                matrix = None   # IB-9: built (and its diagonal checked) on the device by _root_helper
             else:
                 gram = ops.gram
                 normals = prepared["normals"]
@@ -443,31 +476,38 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
                 device = str(self._comm_device) if self._backend=="nccl" else f"cuda:{self._torch.cuda.current_device()}"
             precomputed = (getattr(self, "_root_prepared", None) or {}).get("blocks")
             if self.matrix is None and self._device_root_preparation():
-                precomputed = self._device_prepare(device)
-            self._root_gpu_solver = RootGPUInfluenceSolve(self.operators,self.normals,self.ns_flag,device,
-                tolerance=self.tolerance,max_iterations=self.max_iterations,
-                small_dense_limit=self.root_gpu_dense_limit,block_size=self.root_gpu_block_size,
-                max_block_bytes=self.root_gpu_max_block_bytes,graph_batch_size=self.root_gpu_graph_batch_size,
-                coalesced_blocks=self.root_gpu_coalesced_blocks,
-                geometry_matrix=self.matrix if self.ns_flag else None,
-                precomputed_blocks=precomputed)
+                with nvtx_range("ib:device_prepare"):
+                    precomputed = self._device_prepare(device)
+            with nvtx_range("ib:solver_setup"):
+                self._root_gpu_solver = RootGPUInfluenceSolve(self.operators,self.normals,self.ns_flag,device,
+                    tolerance=self.tolerance,max_iterations=self.max_iterations,
+                    small_dense_limit=self.root_gpu_dense_limit,block_size=self.root_gpu_block_size,
+                    max_block_bytes=self.root_gpu_max_block_bytes,graph_batch_size=self.root_gpu_graph_batch_size,
+                    coalesced_blocks=self.root_gpu_coalesced_blocks,
+                    geometry_matrix=self.matrix if self.ns_flag else None,
+                    normal_geometry_matrix=self.matrix if not self.ns_flag else None,
+                    precomputed_blocks=precomputed)
             self.factorizations += self._root_gpu_solver.preconditioner_setups
             self._operator_cache[self._operator_time]["_root_gpu_solver"] = self._root_gpu_solver
         return self._root_gpu_solver
 
     def _device_prepare(self, device):
-        """Device root preparation: Gram/Morton/blocks for this pose (cached with it); host construction on
-        overflow."""
+        """IB-9: device Gram/Morton/blocks for this pose (cached with it); host fallback on overflow."""
         import cupy as cp
         from .ib_gpu_kernels import device_root_preparation
         with cp.cuda.Device(int(str(device).split(":", 1)[1]) if ":" in str(device) else 0):
             I, prepared, nnz = device_root_preparation(cp, self.operators.interpolation,
                 self.operators.active_coordinates, block_size=self.root_gpu_block_size,
-                max_block_bytes=self.root_gpu_max_block_bytes)
+                max_block_bytes=self.root_gpu_max_block_bytes, normals=None if self.ns_flag else self.normals)
         if prepared is None:
             # More Gram neighbours than the device kernel holds per row: the host construction.
             from .ib_geometry_prefetch import _root_preparation
-            host = _root_preparation(self.operators, self.normals, int(self.ns_flag), int(self.root_gpu_dense_limit),
+            ops = self.operators
+            if getattr(ops, "device_resident", False):
+                from .ib import DeltaOperators3D
+                ops = DeltaOperators3D(ops.interpolation.get(), None, ops.active_indices,
+                                       ops.active_coordinates.get(), ops.cell_volume, ops.surface_volumes, ops.shape)
+            host = _root_preparation(ops, self.normals, int(self.ns_flag), int(self.root_gpu_dense_limit),
                 int(self.root_gpu_block_size), int(self.root_gpu_max_block_bytes), bool(self.root_gpu_coalesced_blocks))
             self.matrix = host["matrix"]
             nnz, prepared = self.matrix.nnz, host["blocks"]
@@ -603,6 +643,9 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
             diagnostic["dense_surface_matrix_allocated"] = self._root_gpu_solver.strategy=="small_dense"
             diagnostic["dense_surface_matrix_root_only"] = True
             diagnostic["root_gpu_allocated_ranks"] = [self.root]
+        if self.body_groups is not None:
+            diagnostic["body_names"] = list(self.body_names)
+            diagnostic["body_force"], diagnostic["body_torque"] = self.body_loads(point_impulse, self.points, dt, time)
         return point_scaled, diagnostic
 
     # ------------------------------------------------------------------
@@ -611,9 +654,8 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
     # Same collectives in the same order, same equations and the same root solve. The support
     # state never leaves the GPU: the root forms the projection with CuPy, spreads with
     # deterministic CSR row products whose operation order is SciPy's (ib_gpu_kernels), and every
-    # rank updates and scatters its owned support cells on the device. The corrected state is
-    # therefore bitwise the host path's; reductions that only feed the returned diagnostics run on
-    # the device and agree to round-off. Validation failures raise in the same phases.
+    # rank updates its owned support cells. Normal Gram preconditioning and independent group
+    # solves can change PCG rounding. The original density-weighted residual is checked.
 
     @property
     def last_point_force(self):
@@ -703,21 +745,54 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         root = {"I": I, "IT": IT, "wall_velocity": cp.asarray(np.ascontiguousarray(self.wall_velocity, dtype=np.float64)),
                 "normals": cp.asarray(np.ascontiguousarray(self.normals, dtype=np.float64)),
                 "points": cp.asarray(np.ascontiguousarray(self.points, dtype=np.float64)),
-                "coordinates": (ops.active_coordinates if isinstance(ops.active_coordinates, cp.ndarray)   # device pose
+                "coordinates": (ops.active_coordinates if isinstance(ops.active_coordinates, cp.ndarray)   # IB-10
                                 else cp.asarray(np.ascontiguousarray(ops.active_coordinates, dtype=np.float64))),
                 # A pose constant (the host path re-derives it from the same CSR every apply).
                 "partition_error": ops.partition_error}
+        if self.body_groups is not None:
+            # Marker indices of every body (pose independent; uploaded with the pose's arrays).
+            root["body_markers"] = tuple(cp.asarray(np.ascontiguousarray(indices, dtype=np.int64))
+                                         for indices, *_ in self.body_groups)
         cache["root"] = root
         return root
 
+    def _device_body_scalars(self, cp, root, point_impulse, dt, time):
+        """Per-body [force, torque] (6 values per body, torque about the body's own moving centre),
+        on the device; the host path's body_loads expressions."""
+        parts = []
+        for markers, (indices, omega, center, translation) in zip(root["body_markers"], self.body_groups):
+            moved = cp.asarray(center + translation * time)
+            impulse = point_impulse[markers]
+            parts.append(-impulse.sum(axis=0) / dt)
+            parts.append(-cp.cross(root["points"][markers] - moved, impulse).sum(axis=0) / dt)
+        return cp.concatenate(parts)
+
+    def _with_body_scalars(self, cp, root, scalars, point_impulse, dt, time):
+        """Insert the per-body loads before the trailing finite-impulse flag (multi-body only)."""
+        if self.body_groups is None:
+            return scalars
+        body = self._device_body_scalars(cp, root, point_impulse, dt, time)
+        return cp.concatenate([scalars[:-1], body, scalars[-1:]])
+
+    def _add_body_diagnostic(self, diagnostic, host):
+        """Per-body loads from the host copy of the projection scalars (multi-body only)."""
+        if self.body_groups is None:
+            return
+        values = np.asarray(host[17:-1], dtype=np.float64).reshape(len(self.body_groups), 6)
+        diagnostic["body_names"] = list(self.body_names)
+        diagnostic["body_force"] = values[:, 0:3].tolist()
+        diagnostic["body_torque"] = values[:, 3:6].tolist()
+
     def _prebuild_root_gpu(self, device):
-        """Root prebuild (root only): this pose's device operators, influence solver and graph execution,
+        """IB-4 (root only): this pose's device operators, influence solver and graph execution,
         built on a nonblocking side stream so the host-to-device copies and block factorizations
         overlap the fluid kernels still queued on the compute stream. The compute stream then
         waits for the side stream; every later use is ordered after it. Same objects and values
         as the lazy construction in the root solve."""
         import cupy as cp
-        cache = self._gpu_pose_cache(device)
+        from .ib_root_gpu_graph import ib_side_stream
+        with nvtx_range("ib:pose_cache"):
+            cache = self._gpu_pose_cache(device)
         helper = self._root_gpu_solver
         if cache["root"] is not None and (helper is None or helper.strategy == "small_dense"
                                           or not helper.graph_batch_size or helper._graph_execution is not None):
@@ -725,17 +800,20 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         with cp.cuda.Device(device.index):
             side = getattr(self, "_prebuild_stream", None)
             if side is None:
-                side = self._prebuild_stream = cp.cuda.Stream(non_blocking=True)
+                side = self._prebuild_stream = ib_side_stream(cp)
             try:
                 with side:
-                    self._gpu_root_operators(cache, cp)
+                    with nvtx_range("ib:root_operators"):
+                        self._gpu_root_operators(cache, cp)
                     helper = self._root_gpu_solver
                     if helper.strategy != "small_dense" and helper.graph_batch_size and helper._graph_execution is None:
                         from .ib_root_gpu_graph import GraphPCGExecution, fast_options
-                        helper._graph_execution = GraphPCGExecution(helper, helper.graph_batch_size)
+                        with nvtx_range("ib:graph_init"):
+                            helper._graph_execution = GraphPCGExecution(helper, helper.graph_batch_size)
                         if "precapture" in fast_options():
                             # Opt-in: the first solve's warm-up and capture, here while the fluid kernels run.
-                            helper._graph_execution.capture()
+                            with nvtx_range("ib:precapture"):
+                                helper._graph_execution.capture()
             finally:
                 # Also after a failure: whatever was already cached (copies enqueued on the side
                 # stream) must be ordered before every later use on the compute stream.
@@ -828,6 +906,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
                 cp.linalg.norm(grid_impulse.sum(axis=0) - point_impulse.sum(axis=0)),
                 cp.linalg.norm(torque - point_torque),
                 cp.isfinite(point_scaled).all().astype(cp.float64)])])
+            scalars = self._with_body_scalars(cp, root, scalars, point_impulse, dt, time)
             host = cp.asnumpy(scalars)
             local_dm = None
             if cache["n_local"]:
@@ -864,6 +943,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         diagnostic["dense_surface_matrix_allocated"] = helper.strategy == "small_dense"
         diagnostic["dense_surface_matrix_root_only"] = True
         diagnostic["root_gpu_allocated_ranks"] = [self.root]
+        self._add_body_diagnostic(diagnostic, host)
         return point_scaled, local_dm, diagnostic
 
     def _root_owns_all_support(self):
@@ -871,11 +951,11 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         return positions is not None and all(not len(p) for peer, p in enumerate(positions) if peer != self.root)
 
     def _root_early(self, q, dt, time):
-        """Early root projection (root owning every support cell): predictor check, projection and
-        spreading of this rank's support before any collective; the scatter into q waits for the
-        corrected-state validation. The values equal the gathered path (the gather is the identity
-        here); validation and solve failures are only recorded and raised later in their regular
-        phases, and q is unchanged by a failed apply."""
+        """IB-7a (root owning every support cell): predictor check, projection and spreading of
+        this rank's support before any collective; the scatter into q waits for the corrected-state
+        validation. The values equal the gathered path (the gather is the identity here);
+        validation and solve failures are only recorded and raised later in their original phases,
+        and q is unchanged by a failed apply."""
         torch = self._torch
         cache = self._gpu_pose_cache(q.device)
         zyx = cache["zyx"]
@@ -901,8 +981,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         return outcome
 
     def _async_root_projection(self):
-        """Opt-in (PCC_IB_ROOT_FAST=...,async): the early root projection without intermediate host reads
-        (graph NS strategy)."""
+        """Opt-in (PCC_IB_ROOT_FAST=...,async): IB-7a without intermediate host reads (graph NS strategy)."""
         from .ib_root_gpu_graph import fast_options
         return ("async" in fast_options() and self.ns_flag == 1 and bool(self.root_gpu_graph_batch_size)
                 and len(self.reference_points) > self.root_gpu_dense_limit)
@@ -911,13 +990,14 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         """_root_early without the host wait on the predictor check: the projection is enqueued at once and
         the predictor flag is read together with the solve's checks and the projection diagnostics in one
         host copy (_root_projection_gpu_async). A failed predictor still yields the unprojected outcome; every
-        value, exception and phase is _root_early's."""
+        value, exception and phase is the original's."""
         torch = self._torch
-        cache = self._gpu_pose_cache(q.device)
-        zyx = cache["zyx"]
-        self._before_support_read()
-        active = q[:, zyx[0], zyx[1], zyx[2]]
-        predictor_bad = ~(torch.isfinite(active).all() & (active[0] > 0).all())
+        with nvtx_range("ib:support_read"):
+            cache = self._gpu_pose_cache(q.device)
+            zyx = cache["zyx"]
+            self._before_support_read()
+            active = q[:, zyx[0], zyx[1], zyx[2]]
+            predictor_bad = ~(torch.isfinite(active).all() & (active[0] > 0).all())
         outcome = {"predictor_bad": predictor_bad, "error": "", "payload": None,
                    "impulses": None, "corrected_bad": None, "scatter": None}
         try:
@@ -927,13 +1007,14 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         except _PredictorBad:
             return outcome
         except Exception as exc:
-            if bool(predictor_bad):      # _root_early never projects here: same outcome (failure path only)
+            if bool(predictor_bad):      # the original never projected: same outcome (failure path only)
                 return outcome
             outcome["error"] = f"{type(exc).__name__}: {exc}"
             return outcome
         outcome["impulses"] = torch.from_dlpack(point_scaled)
-        self._update_support(active, torch.from_dlpack(local_dm))
-        outcome["corrected_bad"] = ~torch.isfinite(active).all()
+        with nvtx_range("ib:update_support"):
+            self._update_support(active, torch.from_dlpack(local_dm))
+            outcome["corrected_bad"] = ~torch.isfinite(active).all()
         outcome["scatter"] = (q, zyx, active)
         return outcome
 
@@ -974,36 +1055,42 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
             cp.linalg.norm(grid_impulse.sum(axis=0) - point_impulse.sum(axis=0)),
             cp.linalg.norm(torque - point_torque),
             cp.isfinite(point_scaled).all().astype(cp.float64)])])
+        scalars = self._with_body_scalars(cp, root, scalars, point_impulse, dt, time)
         local_dm = dm[cp.from_dlpack(cache["local_positions"])] if cache["n_local"] else None
         return dm, scalars, local_dm
 
     def _root_projection_gpu_async(self, values, dt, time, cache, predictor_bad):
         """_root_projection_gpu with a single host read: [predictor bad, the solve's flags, the projection
-        scalars]. Checks are evaluated in the synchronous path's order (predictor, solve inputs,
-        preconditioner parity, PCG, verification, finite impulse); a solve that needs more than the
-        predicted batches continues with the default per-batch reads and the tail is recomputed from its
-        solution."""
+        scalars]. Checks are evaluated in the original order (predictor, solve inputs, preconditioner
+        parity, PCG, verification, finite impulse); a solve that needs more than the predicted batches
+        continues with the original per-batch reads and the tail is recomputed from its solution."""
         import cupy as cp
         with cp.cuda.Device(values.device.index):
-            root = self._gpu_root_operators(cache, cp)
-            I = root["I"]
-            wall = root["wall_velocity"]
-            data = cp.from_dlpack(values)
-            rho = cp.ascontiguousarray(data[0])
-            momentum = cp.ascontiguousarray(data[1:4].T)
-            mismatch = wall - I.apply(momentum / rho[:, None])
-            helper = self._root_helper()
+            with nvtx_range("ib:rhs"):
+                root = self._gpu_root_operators(cache, cp)
+                I = root["I"]
+                wall = root["wall_velocity"]
+                data = cp.from_dlpack(values)
+                rho = cp.ascontiguousarray(data[0])
+                momentum = cp.ascontiguousarray(data[1:4].T)
+                mismatch = wall - I.apply(momentum / rho[:, None])
+                helper = self._root_helper()
             previous = helper.factorizations
-            pending = helper.solve_async(mismatch, rho)
+            with nvtx_range("ib:solve_enqueue"):
+                pending = helper.solve_async(mismatch, rho)
             bad = cp.from_dlpack(predictor_bad.reshape(1).to(self._torch.float64))
             while True:
-                dm, scalars, local_dm = self._projection_tail_gpu(cp, root, momentum, rho, pending.solution, dt, time, cache)
-                packed = cp.concatenate([bad, pending.flags, scalars]).get()
+                with nvtx_range("ib:tail"):
+                    dm, scalars, local_dm = self._projection_tail_gpu(cp, root, momentum, rho, pending.solution, dt, time, cache)
+                    packed_device = cp.concatenate([bad, pending.flags, scalars])
+                with nvtx_range("ib:host_read"):
+                    packed = packed_device.get()
                 if packed[0] != 0.0:
                     raise _PredictorBad()
                 if pending.read(packed[1:1 + pending.size]):
                     break
-                pending = pending.resume()
+                with nvtx_range("ib:resume"):
+                    pending = pending.resume()
             point_scaled, residual, iterations = helper.finish_async(pending)
             self.factorizations += helper.factorizations - previous
             host = packed[1 + pending.size:]
@@ -1042,6 +1129,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         diagnostic["dense_surface_matrix_allocated"] = helper.strategy == "small_dense"
         diagnostic["dense_surface_matrix_root_only"] = True
         diagnostic["root_gpu_allocated_ranks"] = [self.root]
+        self._add_body_diagnostic(diagnostic, host)
         return diagnostic
 
     @staticmethod
@@ -1054,48 +1142,94 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         active[4] += delta
         active[1], active[2], active[3] = n0, n1, n2
 
-    def _apply_gpu_early(self, early, dt):
+    def _finish_projection(self, q, indices, values, impulses, dt, diagnostic, deferred):
+        volume, surface_volumes = self.operators.cell_volume, self.operators.surface_volumes
+        if not self.gpu_projection:
+            force = impulses * volume / dt
+            force_density = force / surface_volumes[:, None]
+
+        def commit():
+            if values is not None:
+                with nvtx_range("ib:scatter"):
+                    q[(slice(None), *indices)] = values
+            if self.gpu_projection:
+                self._lazy_point_force = (impulses, volume, dt, surface_volumes)
+            else:
+                self.last_point_force = force
+                self.last_point_force_density = force_density
+            self.last_diagnostics = diagnostic
+
+        if deferred is None:
+            commit()
+        else:
+            deferred.append(commit)
+        return diagnostic
+
+    def _apply_gpu_early(self, early, dt, deferred):
         """The root's collective sequence after _root_early: the same collectives, in the same
         order and with the same outcomes as _apply_gpu (the gather is empty here)."""
         torch, dist = self._torch, self._dist
-        self._sync_device_error(early["predictor_bad"], "nonfinite support state or nonpositive support density", "predictor validation")
-        error = self._broadcast_text(early["error"], self.root)
+        with nvtx_range("ib:bcast_error"):
+            error = self._broadcast_text(early["error"], self.root)
         if error:
             raise RuntimeError(f"Distributed IB root solve failed: {error}; no alternate force model or regularization applied")
         impulses = early["impulses"]
         if self._distributed:
-            dist.broadcast(impulses, src=self._global_rank(self.root), group=self.process_group)
-        self._sync_device_error(early["corrected_bad"], "nonfinite corrected support state", "corrected state validation")
+            with nvtx_range("ib:bcast_impulses"):
+                dist.broadcast(impulses, src=self._global_rank(self.root), group=self.process_group)
+        with nvtx_range("ib:sync_corrected"):
+            self._sync_device_error(early["corrected_bad"], "nonfinite corrected support state", "corrected state validation")
         q, zyx, active = early["scatter"]
-        q[:, zyx[0], zyx[1], zyx[2]] = active
-        diagnostic = json.loads(self._broadcast_text(early["payload"], self.root))
-        self.__dict__["_lazy_point_force"] = (impulses, self.operators.cell_volume, dt, self.operators.surface_volumes)
-        self.last_diagnostics = diagnostic
-        return diagnostic
+        with nvtx_range("ib:bcast_payload"):
+            diagnostic = json.loads(self._broadcast_text(early["payload"], self.root))
+        return self._finish_projection(q, zyx, active, impulses, dt, diagnostic, deferred)
 
-    def _apply_gpu(self, q, dt, time, early=None):
-        """apply() after the shared validation/geometry phases, with device-resident data."""
-        torch, dist = self._torch, self._dist
+    def _gather_gpu_stage(self, q, early):
+        torch = self._torch
+        stage = _GPUStage(q, early)
         if early is not None:
-            return self._apply_gpu_early(early, dt)
-        cache = self._gpu_pose_cache(q.device)
+            with nvtx_range("ib:sync_predictor"):
+                self._sync_device_error(early["predictor_bad"], "nonfinite support state or nonpositive support density",
+                                        "predictor validation")
+            return stage
+        with nvtx_range("ib:support_read"):
+            cache = self._gpu_pose_cache(q.device)
+            zyx, n_local = cache["zyx"], cache["n_local"]
+            self._before_support_read()
+            active = q[:, zyx[0], zyx[1], zyx[2]] if n_local else None          # (5, n_local) device copy
+            bad = None
+            if n_local:
+                bad = ~(torch.isfinite(active).all() & (active[0] > 0).all())
+        with nvtx_range("ib:sync_predictor"):
+            self._sync_device_error(bad, "nonfinite support state or nonpositive support density", "predictor validation")
+        with nvtx_range("ib:gather"):
+            packed = active[:4].T.contiguous() if n_local else None
+            values = self._gather_compact_gpu(packed, cache)
+        stage.cache, stage.active, stage.values = cache, active, values
+        return stage
+
+    def _solve_gpu_stage(self, stage, dt, time):
+        """Root-local after all participating support cells have arrived."""
+        if self.rank != self.root or stage.early is not None:
+            return
+        try:
+            with nvtx_range("ib:root_projection"):
+                stage.point_scaled, stage.local_dm, diagnostic = self._root_projection_gpu(
+                    stage.values, dt, time, stage.cache)
+                stage.payload = json.dumps(diagnostic, allow_nan=False, separators=(",", ":"))
+        except Exception as exc:
+            stage.error = f"{type(exc).__name__}: {exc}"
+        stage.values = None
+
+    def _distribute_gpu_stage(self, stage, dt, deferred):
+        if stage.early is not None:
+            return self._apply_gpu_early(stage.early, dt, deferred)
+        torch, dist = self._torch, self._dist
+        q, cache, active = stage.q, stage.cache, stage.active
         zyx, n_local = cache["zyx"], cache["n_local"]
-        self._before_support_read()
-        active = q[:, zyx[0], zyx[1], zyx[2]] if n_local else None          # (5, n_local) device copy
-        bad = None
-        if n_local:
-            bad = ~(torch.isfinite(active).all() & (active[0] > 0).all())
-        self._sync_device_error(bad, "nonfinite support state or nonpositive support density", "predictor validation")
-        packed = active[:4].T.contiguous() if n_local else None
-        values = self._gather_compact_gpu(packed, cache)
-        point_scaled, local_dm, diagnostic, payload, error = None, None, None, None, ""
-        if self.rank == self.root:
-            try:
-                point_scaled, local_dm, diagnostic = self._root_projection_gpu(values, dt, time, cache)
-                payload = json.dumps(diagnostic, allow_nan=False, separators=(",", ":"))
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-        error = self._broadcast_text(error if self.rank == self.root else None, self.root)
+        local_dm, point_scaled, payload, error = stage.local_dm, stage.point_scaled, stage.payload, stage.error
+        with nvtx_range("ib:bcast_error"):
+            error = self._broadcast_text(error if self.rank == self.root else None, self.root)
         if error:
             raise RuntimeError(f"Distributed IB root solve failed: {error}; no alternate force model or regularization applied")
         if self.rank == self.root:
@@ -1103,7 +1237,8 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         else:
             impulses = torch.empty((len(self.points), 3), dtype=torch.float64, device=self._comm_device)
         if self._distributed:
-            dist.broadcast(impulses, src=self._global_rank(self.root), group=self.process_group)
+            with nvtx_range("ib:bcast_impulses"):
+                dist.broadcast(impulses, src=self._global_rank(self.root), group=self.process_group)
         bad = None
         if n_local:
             if local_dm is not None:
@@ -1113,20 +1248,37 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
                 from .ib_gpu_kernels import DeviceCSR
                 with cp.cuda.Device(q.device.index):
                     if cache["local_transpose"] is None:
-                        cache["local_transpose"] = DeviceCSR.from_scipy(cp, self._local_transpose)
+                        transpose = self._local_transpose
+                        borrow = isinstance(transpose.data, cp.ndarray)
+                        cache["local_transpose"] = (DeviceCSR.from_cupy(cp, transpose) if borrow else
+                                                    DeviceCSR.from_scipy(cp, transpose))
                     dm = torch.from_dlpack(cache["local_transpose"].apply(cp.from_dlpack(impulses)))
             self._update_support(active, dm)
             bad = ~torch.isfinite(active).all()
-        self._sync_device_error(bad, "nonfinite corrected support state", "corrected state validation")
-        if n_local:
-            q[:, zyx[0], zyx[1], zyx[2]] = active
-        diagnostic = json.loads(self._broadcast_text(payload, self.root))
-        self.__dict__["_lazy_point_force"] = (impulses, self.operators.cell_volume, dt, self.operators.surface_volumes)
-        self.last_diagnostics = diagnostic
-        return diagnostic
+        with nvtx_range("ib:sync_corrected"):
+            self._sync_device_error(bad, "nonfinite corrected support state", "corrected state validation")
+        with nvtx_range("ib:bcast_payload"):
+            diagnostic = json.loads(self._broadcast_text(payload, self.root))
+        return self._finish_projection(q, zyx, active, impulses, dt, diagnostic, deferred)
+
+    def _apply_gpu(self, q, dt, time, early=None, deferred=None):
+        stage = self._gather_gpu_stage(q, early)
+        self._solve_gpu_stage(stage, dt, time)
+        return self._distribute_gpu_stage(stage, dt, deferred)
 
     def apply(self, q, dt, time):
         """Collectively correct only owned support cells and return global loads."""
+        begun = self.begin_apply(q, dt, time)
+        timer = getattr(self, "_section_timer", None)
+        if timer is not None:
+            timer.replace("ib_collective")
+        return self.finish_apply(begun)
+
+    def begin_apply(self, q, dt, time):
+        """Local (collective-free) first part of apply: validation, the opt-in early pose update and
+        device prebuild and, on a root owning all its support, the early projection (IB-4/IB-7a).
+        Several boundaries with different roots call begin_apply for all of them before any
+        finish_apply, so their root projections run concurrently on different ranks."""
         torch = self._torch
         error = ""
         is_torch = isinstance(q, torch.Tensor)
@@ -1148,44 +1300,67 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
             error = "NCCL owned q must be on this rank's current CUDA device"
         early_geometry = None
         if self.gpu_projection and not error:
-            # Early pose update and root prebuild: they run before the first collective, i.e.
-            # while this stage's fluid kernels still execute. A pose failure is reported in the
-            # regular geometry-update phase; a failed device prebuild is simply rebuilt (and
+            # IB-4: the pose update and the root's device setup run before the first collective,
+            # i.e. while this stage's fluid kernels still execute. A pose failure is reported in
+            # the original geometry-update phase; a failed device prebuild is simply rebuilt (and
             # raised) by the root solve exactly as without it.
             try:
-                self._update_operators(float(time))
+                with nvtx_range("ib:pose"):
+                    self._update_operators(float(time))
             except (ValueError, RuntimeError, MemoryError) as exc:
                 early_geometry = f"{type(exc).__name__}: {exc}"
             else:
                 if self.rank == self.root:
                     try:
-                        self._prebuild_root_gpu(q.device)
+                        with nvtx_range("ib:prebuild"):
+                            self._prebuild_root_gpu(q.device)
                     except Exception:
                         pass
         early = None
         if (self.gpu_projection and not error and early_geometry is None and self.rank == self.root
                 and self._root_owns_all_support()):
-            # Early root projection: the root projects its own support right after its own stage
-            # work, before the collectives (which then exchange the stored outcome in the regular order).
-            early = (self._root_early_async(q, dt, float(time)) if self._async_root_projection()
-                     else self._root_early(q, dt, float(time)))
-        self._sync_error(error, "state validation")
+            # IB-7a: the root projects its own support right after its own stage work, before the
+            # collectives (which then exchange the stored outcome in the original order).
+            with nvtx_range("ib:early_projection"):
+                early = (self._root_early_async(q, dt, float(time)) if self._async_root_projection()
+                         else self._root_early(q, dt, float(time)))
+        return (q, dt, time, error, early_geometry, early, is_torch)
+
+    def _validate_begun(self, begun):
+        """Collective validation of the stage parameters and the prepared pose."""
+        torch = self._torch
+        q, dt, time, error, early_geometry, early, is_torch = begun
+        with nvtx_range("ib:sync_validation"):
+            self._sync_error(error, "state validation")
         if self._distributed:
-            stage, stages = self._stage_control, self._stage_receives
-            self._stage_scalars[0].fill_(dt); self._stage_scalars[1].fill_(time)
-            self._dist.all_gather(stages, stage, group=self.process_group)
-            if any(not torch.equal(value, stages[0]) for value in stages[1:]):
-                raise RuntimeError("Distributed IB stage dt/time must be identical on every rank")
+            with nvtx_range("ib:stage_allgather"):
+                stage, stages = self._stage_control, self._stage_receives
+                self._stage_scalars[0].fill_(dt); self._stage_scalars[1].fill_(time)
+                self._dist.all_gather(stages, stage, group=self.process_group)
+                if any(not torch.equal(value, stages[0]) for value in stages[1:]):
+                    raise RuntimeError("Distributed IB stage dt/time must be identical on every rank")
         if early_geometry is not None:
             error = early_geometry
         else:
             try:
-                self._update_operators(float(time))
+                with nvtx_range("ib:pose"):
+                    self._update_operators(float(time))
             except (ValueError, RuntimeError, MemoryError) as exc:
                 error = f"{type(exc).__name__}: {exc}"
-        self._sync_error(error, "geometry update")
+        with nvtx_range("ib:sync_geometry"):
+            self._sync_error(error, "geometry update")
+    def gather_group_stage(self, begun):
+        self._validate_begun(begun)
+        q, _, _, _, _, early, _ = begun
+        return self._gather_gpu_stage(q, early)
+
+    def finish_apply(self, begun, *, deferred=None):
+        """Validate, project and distribute one surface group."""
+        self._validate_begun(begun)
+        torch = self._torch
+        q, dt, time, _, _, early, is_torch = begun
         if self.gpu_projection:
-            return self._apply_gpu(q, dt, float(time), early=early)
+            return self._apply_gpu(q, dt, float(time), early=early, deferred=deferred)
         self._before_support_read()
         active, packed, indices = self._read_active(q)
         error = "nonfinite support state or nonpositive support density" if (not np.isfinite(active).all() or np.any(active[0] <= 0)) else ""
@@ -1205,7 +1380,7 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         error = self._broadcast_text(error if self.rank == self.root else None, self.root)
         if error:
             raise RuntimeError(f"Distributed IB root solve failed: {error}; no alternate force model or regularization applied")
-        # SuperLU's multiple-RHS result can be column-major strided. Collectives
+        # SuperLU's multiple-RHS result can be Fortran-strided. Collectives
         # exchange storage order, so explicitly use row-major buffers on both
         # sender and receiver rather than permuting the three force columns.
         impulses = torch.as_tensor(np.ascontiguousarray(point_scaled), dtype=torch.float64, device=self._comm_device) if self.rank == self.root else torch.empty((len(self.points), 3), dtype=torch.float64, device=self._comm_device)
@@ -1219,14 +1394,9 @@ class DistributedImmersedBoundary3D(ImmersedBoundary3D):
         active[1:4] = new_momentum.T
         self._sync_error("nonfinite corrected support state" if not np.isfinite(active).all() else "", "corrected state validation")
         if is_torch:
-            q[:, indices[0], indices[1], indices[2]] = torch.as_tensor(active, dtype=q.dtype, device=q.device)
-        else:
-            q[:, indices[0], indices[1], indices[2]] = active
+            active = torch.as_tensor(active, dtype=q.dtype, device=q.device)
         diagnostic = json.loads(self._broadcast_text(payload, self.root))
-        self.last_point_force = point_scaled * self.operators.cell_volume / dt
-        self.last_point_force_density = self.last_point_force / self.operators.surface_volumes[:, None]
-        self.last_diagnostics = diagnostic
-        return diagnostic
+        return self._finish_projection(q, indices, active, point_scaled, dt, diagnostic, deferred)
 
 
 __all__ = ["DistributedImmersedBoundary3D"]

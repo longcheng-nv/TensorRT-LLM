@@ -17,6 +17,9 @@ def save_checkpoint(solver,path):
               "last_dt":solver.last_dt,"initial_integrals":solver.initial_integrals.tolist(),
               "last_ib":solver.last_ib,
               "pml":None if solver.pml_coefficients is None else solver.pml_coefficients.metadata}
+    from .incident import PlaneWaveIncidence
+    if isinstance(getattr(solver,'incident',None), PlaneWaveIncidence):
+        metadata['incident_waves'] = solver.incident.wave_data()
     temporary=path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         with temporary.open("wb") as f:
@@ -56,7 +59,7 @@ def load_checkpoint(path,ib=None,backend=None,device=None):
         # Historical files did not name their sponge boundary. A changed
         # constructor default must never change the equations of a restart.
         cfg.setdefault("boundary_condition","sponge")
-        for key in ("origin","freestream_velocity","periodic_axes"):
+        for key in ("origin","freestream_velocity","periodic_axes","body_force","body_force_bounds","viscous_bounds"):
             if cfg.get(key) is not None:cfg[key]=tuple(cfg[key])
         if backend is not None:cfg["backend"]=backend
         if device is not None:cfg["device"]=device
@@ -84,6 +87,9 @@ def load_checkpoint(path,ib=None,backend=None,device=None):
     solver.last_dt=last_dt
     solver.last_ib=metadata.get("last_ib",{})
     solver.initial_integrals=initial
+    if 'incident_waves' in metadata:
+        from .incident import PlaneWaveIncidence
+        solver.set_incident_field(PlaneWaveIncidence.restore(solver,metadata['incident_waves']))
     return solver
 
 

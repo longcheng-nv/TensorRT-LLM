@@ -1,0 +1,764 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="pyCartCaaS 11+9 对转开放转子在 Hopper 上的完整物理步实测、误差及 144 分区性能模型。"><title>对转开放转子的 Hopper 整步性能 | pyCartCaaS</title><style>
+:root{font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:#18333a;background:#f5f7f6}*{box-sizing:border-box}body{margin:0}main{max-width:1040px;margin:0 auto;padding:46px clamp(17px,4.8vw,59px) 58px;background:white}header{border-top:5px solid #00695e;border-bottom:1px solid #cedad6;padding:25px 0 21px}header p{margin:6px 0}.meta,figcaption,small{color:#425d60;font-size:.9rem}h1{font-size:clamp(1.9rem,4.2vw,2.9rem);line-height:1.22;margin:.24em 0 .35em;color:#103c3c}h2{font-size:1.53rem;line-height:1.35;margin:0 0 12px}section{margin-top:34px}p{margin:.55em 0}.lead{font-size:1.1rem;max-width:54em}.key{font-weight:720;color:#005e55}nav{display:flex;flex-wrap:wrap;gap:.25em 1.25em;margin-top:.8em}a{color:#005e55;text-underline-offset:.2em}a:focus-visible,summary:focus-visible{outline:3px solid #ce7b26;outline-offset:2px}.wrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:.93rem;line-height:1.5;font-variant-numeric:tabular-nums}th,td{padding:9px 10px;border-bottom:1px solid #d3ded9;text-align:left;vertical-align:top}thead th{background:#eaf3ef;color:#193f3b}td.num,th.num{text-align:right;white-space:nowrap}figure{margin:22px 0 12px}figure svg{width:100%;height:auto;display:block}summary{cursor:pointer;font-weight:650;padding:.65rem 0}pre{margin:0;padding:12px;overflow:auto;background:#eff3f1;font-size:.8rem;line-height:1.45}details{border-bottom:1px solid #cadad3}.verdict{background:#eaf3ef;padding:12px 16px;border-left:4px solid #00695e}footer{border-top:1px solid #cddbd6;margin-top:32px;padding-top:12px;color:#425d60;font-size:.88rem}@media(max-width:620px){main{padding-top:18px}th,td{padding:7px 6px}.wide{min-width:525px}}@media print{:root{background:white}main{max-width:none;padding:0;font-size:10pt}nav,details{display:none}.wrap{overflow:visible}h2,figcaption{break-after:avoid}tr,figure{break-inside:avoid}section{margin-top:17pt}a{color:inherit}}
+</style></head><body><main><header>
+<p class="meta">pyCartCaaS · 性能实验报告 · 2026 年 12 月 9 日</p><h1>对转开放转子的 Hopper 整步性能</h1>
+<p class="lead">在 11+9 叶的三维全域算例上，本轮有全场对照的最快实测为 <span class="key">32 张 H200，320.839 ms/接受步</span>。144 张 Hopper 的目标为 48.97 ms/接受步。目标规模的完整耦合计时仍待验证。</p>
+<nav aria-label="报告目录"><a href="#case">算例与计时</a><a href="#timing">整步实测</a><a href="#compile-wall">预编译与壁面求解</a><a href="#accuracy">误差随时间的变化</a><a href="#model">144 分区模型</a></nav></header>
+<section id="case"><h2>算例与计时范围</h2><p>前排 11 叶、后排 9 叶的开放转子采用公开代理构型。三维 Cartesian 网格为 1128 × 1128 × 1013，共 1,288,924,992 个单元。每个接受的物理步包含三个 SSPRK 阶段，推进可压缩 Navier–Stokes 方程，计算黏性通量和 WALE 亚格子模型，施加两排叶片的浸入壁面约束，并完成滤波、压力耗散、非线性 PML 及跨分区同步。</p>
+<p>比较同一硬件、同一初始状态和相同的接受步。基准采用原生 FP64。无损传输检查守恒量 Q 的五个分量、PML 辅助量与原生运行的 FP64 位型，并核验时间步、力、力矩和壁面投影。补偿通信由两端维护同步的 FP64 基值，以 FP32 传送被选中的增量，逐帧重建基值。后者可能改变近壁扰动和迭代轨迹。</p></section>
+<section id="timing"><h2>同一组 GPU 上的全域实测</h2><div class="wrap"><table class="wide"><thead><tr><th scope="col">GPU 与计时窗</th><th scope="col">候选方案</th><th scope="col" class="num">原生 ms/步</th><th scope="col" class="num">候选 ms/步</th><th scope="col">测量范围</th></tr></thead><tbody>
+<tr><th scope="row">8 H200<br><small>第 105–144 步</small></th><td>补偿 FP32 面通信</td><td class="num">682.913</td><td class="num">578.257</td><td>两台各四卡，正反序各一次。平均减少 15.33%，40/40 个物理步配对更快。</td></tr>
+<tr><th scope="row">32 H200<br><small>8 步预热，20 步计时</small></th><td>补偿 FP32 面通信</td><td class="num">369.140</td><td class="num">320.839</td><td>六台主机，候选测量一轮。另一轮原生为 369.049 ms/步。此配置部分同机面也采用该协议。</td></tr>
+<tr><th scope="row">64 H200<br><small>第 129–148 步</small></th><td>参考态面路由与无损首包</td><td class="num">475.482</td><td class="num">464.689</td><td>十台主机，4 × 4 × 4 分区，正反序各一次。11/20 个物理步配对更快，终点流场、PML 和物理诊断逐位一致。</td></tr>
+</tbody></table></div><p>32 卡最快配置实际推进 40.17 亿单元/秒，目标要求 263.21 亿单元/秒。各行的部署、热身长度和协议不同，性能差应在同一行内解释。</p>
+<figure><svg role="img" aria-labelledby="figtitle figdesc" xmlns:xlink="http://www.w3.org/1999/xlink" width="626.4pt" height="248.4pt" viewBox="0 0 626.4 248.4" xmlns="http://www.w3.org/2000/svg" version="1.1"><title id="figtitle">八张 H200 上四轮全域试验的逐步比较</title><desc id="figdesc">每组实线表示两次相同配置的逐步均值，阴影为两次实测范围。四十步的补偿方案配对均值均更短。下方可展开原始数值。</desc>
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>pyCartCaaS</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 248.4
+L 626.4 248.4
+L 626.4 0
+L 0 0
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 49.128365 215.04351
+L 613.85601 215.04351
+L 613.85601 3.00024
+L 49.128365 3.00024
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="matplotlib.axis_1">
+    <g id="xtick_1">
+     <g id="line2d_1">
+      <defs>
+       <path id="mb9156dda74" d="M 0 0
+L 0 3.5
+" style="stroke: #000000; stroke-width: 0.8"/>
+      </defs>
+      <g>
+       <use xlink:href="#mb9156dda74" x="49.128365" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_1">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="49.128365" y="229.641948" transform="rotate(-0 49.128365 229.641948)">105</text>
+     </g>
+    </g>
+    <g id="xtick_2">
+     <g id="line2d_2">
+      <g>
+       <use xlink:href="#mb9156dda74" x="121.529345" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_2">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="121.529345" y="229.641948" transform="rotate(-0 121.529345 229.641948)">110</text>
+     </g>
+    </g>
+    <g id="xtick_3">
+     <g id="line2d_3">
+      <g>
+       <use xlink:href="#mb9156dda74" x="193.930325" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_3">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="193.930325" y="229.641948" transform="rotate(-0 193.930325 229.641948)">115</text>
+     </g>
+    </g>
+    <g id="xtick_4">
+     <g id="line2d_4">
+      <g>
+       <use xlink:href="#mb9156dda74" x="266.331305" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_4">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="266.331305" y="229.641948" transform="rotate(-0 266.331305 229.641948)">120</text>
+     </g>
+    </g>
+    <g id="xtick_5">
+     <g id="line2d_5">
+      <g>
+       <use xlink:href="#mb9156dda74" x="338.732286" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_5">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="338.732286" y="229.641948" transform="rotate(-0 338.732286 229.641948)">125</text>
+     </g>
+    </g>
+    <g id="xtick_6">
+     <g id="line2d_6">
+      <g>
+       <use xlink:href="#mb9156dda74" x="411.133266" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_6">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="411.133266" y="229.641948" transform="rotate(-0 411.133266 229.641948)">130</text>
+     </g>
+    </g>
+    <g id="xtick_7">
+     <g id="line2d_7">
+      <g>
+       <use xlink:href="#mb9156dda74" x="483.534246" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_7">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="483.534246" y="229.641948" transform="rotate(-0 483.534246 229.641948)">135</text>
+     </g>
+    </g>
+    <g id="xtick_8">
+     <g id="line2d_8">
+      <g>
+       <use xlink:href="#mb9156dda74" x="555.935226" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_8">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="555.935226" y="229.641948" transform="rotate(-0 555.935226 229.641948)">140</text>
+     </g>
+    </g>
+    <g id="xtick_9">
+     <g id="line2d_9">
+      <g>
+       <use xlink:href="#mb9156dda74" x="613.85601" y="215.04351" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_9">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="613.85601" y="229.641948" transform="rotate(-0 613.85601 229.641948)">144</text>
+     </g>
+    </g>
+    <g id="text_10">
+     <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="331.492187" y="243.320073" transform="rotate(-0 331.492187 243.320073)">Accepted physical step</text>
+    </g>
+   </g>
+   <g id="matplotlib.axis_2">
+    <g id="ytick_1">
+     <g id="line2d_10">
+      <path d="M 49.128365 190.741654
+L 613.85601 190.741654
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_11">
+      <defs>
+       <path id="mdfebed7f70" d="M 0 0
+L -3.5 0
+" style="stroke: #000000; stroke-width: 0.8"/>
+      </defs>
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="190.741654" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_11">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="194.540873" transform="rotate(-0 42.128365 194.540873)">500</text>
+     </g>
+    </g>
+    <g id="ytick_2">
+     <g id="line2d_12">
+      <path d="M 49.128365 164.623907
+L 613.85601 164.623907
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_13">
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="164.623907" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_12">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="168.423126" transform="rotate(-0 42.128365 168.423126)">600</text>
+     </g>
+    </g>
+    <g id="ytick_3">
+     <g id="line2d_14">
+      <path d="M 49.128365 138.50616
+L 613.85601 138.50616
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_15">
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="138.50616" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_13">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="142.305378" transform="rotate(-0 42.128365 142.305378)">700</text>
+     </g>
+    </g>
+    <g id="ytick_4">
+     <g id="line2d_16">
+      <path d="M 49.128365 112.388412
+L 613.85601 112.388412
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_17">
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="112.388412" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_14">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="116.187631" transform="rotate(-0 42.128365 116.187631)">800</text>
+     </g>
+    </g>
+    <g id="ytick_5">
+     <g id="line2d_18">
+      <path d="M 49.128365 86.270665
+L 613.85601 86.270665
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_19">
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="86.270665" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_15">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="90.069884" transform="rotate(-0 42.128365 90.069884)">900</text>
+     </g>
+    </g>
+    <g id="ytick_6">
+     <g id="line2d_20">
+      <path d="M 49.128365 60.152918
+L 613.85601 60.152918
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_21">
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="60.152918" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_16">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="63.952137" transform="rotate(-0 42.128365 63.952137)">1000</text>
+     </g>
+    </g>
+    <g id="ytick_7">
+     <g id="line2d_22">
+      <path d="M 49.128365 34.035171
+L 613.85601 34.035171
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_23">
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="34.035171" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_17">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="37.83439" transform="rotate(-0 42.128365 37.83439)">1100</text>
+     </g>
+    </g>
+    <g id="ytick_8">
+     <g id="line2d_24">
+      <path d="M 49.128365 7.917424
+L 613.85601 7.917424
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #b0b0b0; stroke-opacity: 0.21; stroke-width: 0.8; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_25">
+      <g>
+       <use xlink:href="#mdfebed7f70" x="49.128365" y="7.917424" style="stroke: #000000; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_18">
+      <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: end" x="42.128365" y="11.716642" transform="rotate(-0 42.128365 11.716642)">1200</text>
+     </g>
+    </g>
+    <g id="text_19">
+     <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: middle" x="10.598678" y="109.021875" transform="rotate(-90 10.598678 109.021875)">Time (ms)</text>
+    </g>
+   </g>
+   <g id="FillBetweenPolyCollection_1">
+    <defs>
+     <path id="m9d1d48d3f9" d="M 49.128365 -101.926946
+L 49.128365 -71.405574
+L 63.608561 -87.714323
+L 78.088757 -95.059854
+L 92.568953 -93.079542
+L 107.049149 -90.746429
+L 121.529345 -89.429262
+L 136.009541 -159.964497
+L 150.489737 -84.990036
+L 164.969933 -85.69985
+L 179.450129 -87.367053
+L 193.930325 -88.800584
+L 208.410521 -87.697851
+L 222.890717 -101.005833
+L 237.370913 -79.820571
+L 251.851109 -85.20462
+L 266.331305 -82.447204
+L 280.811501 -156.531081
+L 295.291697 -234.784533
+L 309.771893 -98.281837
+L 324.252089 -85.207878
+L 338.732286 -78.212527
+L 353.212482 -88.948243
+L 367.692678 -97.308452
+L 382.172874 -101.585966
+L 396.65307 -100.617553
+L 411.133266 -85.703161
+L 425.613462 -161.46938
+L 440.093658 -81.049441
+L 454.573854 -97.601389
+L 469.05405 -98.941114
+L 483.534246 -92.012684
+L 498.014442 -93.9063
+L 512.494638 -74.89217
+L 526.974834 -81.006698
+L 541.45503 -99.323525
+L 555.935226 -79.452097
+L 570.415422 -167.133792
+L 584.895618 -89.29811
+L 599.375814 -78.805575
+L 613.85601 -86.622363
+L 613.85601 -99.024242
+L 613.85601 -99.024242
+L 599.375814 -83.244876
+L 584.895618 -109.410731
+L 570.415422 -171.929464
+L 555.935226 -81.064402
+L 541.45503 -102.121403
+L 526.974834 -113.007004
+L 512.494638 -112.589293
+L 498.014442 -95.077375
+L 483.534246 -104.302158
+L 469.05405 -102.203258
+L 454.573854 -118.298591
+L 440.093658 -108.51151
+L 425.613462 -174.084982
+L 411.133266 -97.481419
+L 396.65307 -101.965663
+L 382.172874 -103.948897
+L 367.692678 -112.314511
+L 353.212482 -93.254253
+L 338.732286 -87.366697
+L 324.252089 -106.873646
+L 309.771893 -111.6878
+L 295.291697 -235.76143
+L 280.811501 -168.641064
+L 266.331305 -106.415747
+L 251.851109 -96.436131
+L 237.370913 -110.3875
+L 222.890717 -101.539125
+L 208.410521 -104.262647
+L 193.930325 -99.345987
+L 179.450129 -99.880598
+L 164.969933 -94.614773
+L 150.489737 -88.00477
+L 136.009541 -163.644121
+L 121.529345 -99.249748
+L 107.049149 -111.274812
+L 92.568953 -95.188272
+L 78.088757 -96.232697
+L 63.608561 -94.576542
+L 49.128365 -101.926946
+z
+"/>
+    </defs>
+    <g clip-path="url(#p1b775525ad)">
+     <use xlink:href="#m9d1d48d3f9" x="0" y="248.4" style="fill: #405267; fill-opacity: 0.13"/>
+    </g>
+   </g>
+   <g id="FillBetweenPolyCollection_2">
+    <defs>
+     <path id="m740cdffc6f" d="M 49.128365 -85.432016
+L 49.128365 -79.784463
+L 63.608561 -58.505525
+L 78.088757 -44.990865
+L 92.568953 -57.342966
+L 107.049149 -56.034351
+L 121.529345 -45.0474
+L 136.009541 -121.46748
+L 150.489737 -56.851349
+L 164.969933 -55.8632
+L 179.450129 -77.244575
+L 193.930325 -63.472851
+L 208.410521 -71.430193
+L 222.890717 -60.442848
+L 237.370913 -72.091703
+L 251.851109 -63.580771
+L 266.331305 -52.409825
+L 280.811501 -139.700937
+L 295.291697 -187.852185
+L 309.771893 -58.361743
+L 324.252089 -59.0495
+L 338.732286 -44.646417
+L 353.212482 -57.200567
+L 367.692678 -60.897809
+L 382.172874 -55.514679
+L 396.65307 -43.779337
+L 411.133266 -59.328269
+L 425.613462 -136.085151
+L 440.093658 -42.99482
+L 454.573854 -63.920857
+L 469.05405 -60.986044
+L 483.534246 -54.328114
+L 498.014442 -76.866965
+L 512.494638 -63.692827
+L 526.974834 -77.427419
+L 541.45503 -53.908531
+L 555.935226 -47.427362
+L 570.415422 -138.638882
+L 584.895618 -60.35468
+L 599.375814 -76.216791
+L 613.85601 -60.149336
+L 613.85601 -72.989415
+L 613.85601 -72.989415
+L 599.375814 -80.368583
+L 584.895618 -76.323748
+L 570.415422 -140.045857
+L 555.935226 -81.102707
+L 541.45503 -76.613934
+L 526.974834 -79.522715
+L 512.494638 -63.696531
+L 498.014442 -78.094251
+L 483.534246 -77.499613
+L 469.05405 -77.154577
+L 454.573854 -67.428621
+L 440.093658 -63.042284
+L 425.613462 -146.281781
+L 411.133266 -60.594166
+L 396.65307 -80.998002
+L 382.172874 -73.497125
+L 367.692678 -90.560807
+L 353.212482 -61.027687
+L 338.732286 -75.061762
+L 324.252089 -75.71107
+L 309.771893 -68.212663
+L 295.291697 -201.889474
+L 280.811501 -158.179783
+L 266.331305 -90.000007
+L 251.851109 -70.6259
+L 237.370913 -72.860734
+L 222.890717 -61.250245
+L 208.410521 -84.703165
+L 193.930325 -89.034074
+L 179.450129 -78.619601
+L 164.969933 -69.373707
+L 150.489737 -75.296904
+L 136.009541 -142.742386
+L 121.529345 -74.467684
+L 107.049149 -71.837109
+L 92.568953 -69.779363
+L 78.088757 -80.981791
+L 63.608561 -90.171437
+L 49.128365 -85.432016
+z
+"/>
+    </defs>
+    <g clip-path="url(#p1b775525ad)">
+     <use xlink:href="#m740cdffc6f" x="0" y="248.4" style="fill: #006e63; fill-opacity: 0.13"/>
+    </g>
+   </g>
+   <g id="line2d_26">
+    <path d="M 49.128365 161.73374
+L 63.608561 157.254568
+L 78.088757 152.753724
+L 92.568953 154.266093
+L 107.049149 147.389379
+L 121.529345 154.060495
+L 136.009541 86.595691
+L 150.489737 161.902597
+L 164.969933 158.242689
+L 179.450129 154.776175
+L 193.930325 154.326715
+L 208.410521 152.419751
+L 222.890717 147.127521
+L 237.370913 153.295965
+L 251.851109 157.579625
+L 266.331305 153.968524
+L 280.811501 85.813927
+L 295.291697 13.127019
+L 309.771893 143.415181
+L 324.252089 152.359238
+L 338.732286 165.610388
+L 353.212482 157.298752
+L 367.692678 143.588519
+L 382.172874 145.632569
+L 396.65307 147.108392
+L 411.133266 156.80771
+L 425.613462 80.622819
+L 440.093658 153.619524
+L 454.573854 140.45001
+L 469.05405 147.827814
+L 483.534246 150.242579
+L 498.014442 153.908163
+L 512.494638 154.659269
+L 526.974834 151.393149
+L 541.45503 147.677536
+L 555.935226 168.141751
+L 570.415422 78.868372
+L 584.895618 149.04558
+L 599.375814 167.374775
+L 613.85601 155.576697
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #405267; stroke-width: 1.65; stroke-linecap: square"/>
+    <defs>
+     <path id="m8324cd759c" d="M 0 0.75
+C 0.198902 0.75 0.389685 0.670975 0.53033 0.53033
+C 0.670975 0.389685 0.75 0.198902 0.75 0
+C 0.75 -0.198902 0.670975 -0.389685 0.53033 -0.53033
+C 0.389685 -0.670975 0.198902 -0.75 0 -0.75
+C -0.198902 -0.75 -0.389685 -0.670975 -0.53033 -0.53033
+C -0.670975 -0.389685 -0.75 -0.198902 -0.75 0
+C -0.75 0.198902 -0.670975 0.389685 -0.53033 0.53033
+C -0.389685 0.670975 -0.198902 0.75 0 0.75
+z
+" style="stroke: #405267"/>
+    </defs>
+    <g clip-path="url(#p1b775525ad)">
+     <use xlink:href="#m8324cd759c" x="49.128365" y="161.73374" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="63.608561" y="157.254568" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="78.088757" y="152.753724" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="92.568953" y="154.266093" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="107.049149" y="147.389379" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="121.529345" y="154.060495" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="136.009541" y="86.595691" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="150.489737" y="161.902597" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="164.969933" y="158.242689" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="179.450129" y="154.776175" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="193.930325" y="154.326715" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="208.410521" y="152.419751" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="222.890717" y="147.127521" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="237.370913" y="153.295965" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="251.851109" y="157.579625" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="266.331305" y="153.968524" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="280.811501" y="85.813927" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="295.291697" y="13.127019" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="309.771893" y="143.415181" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="324.252089" y="152.359238" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="338.732286" y="165.610388" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="353.212482" y="157.298752" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="367.692678" y="143.588519" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="382.172874" y="145.632569" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="396.65307" y="147.108392" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="411.133266" y="156.80771" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="425.613462" y="80.622819" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="440.093658" y="153.619524" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="454.573854" y="140.45001" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="469.05405" y="147.827814" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="483.534246" y="150.242579" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="498.014442" y="153.908163" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="512.494638" y="154.659269" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="526.974834" y="151.393149" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="541.45503" y="147.677536" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="555.935226" y="168.141751" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="570.415422" y="78.868372" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="584.895618" y="149.04558" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="599.375814" y="167.374775" style="fill: #405267; stroke: #405267"/>
+     <use xlink:href="#m8324cd759c" x="613.85601" y="155.576697" style="fill: #405267; stroke: #405267"/>
+    </g>
+   </g>
+   <g id="line2d_27">
+    <path d="M 49.128365 165.791761
+L 63.608561 174.061519
+L 78.088757 185.413672
+L 92.568953 184.838836
+L 107.049149 184.46427
+L 121.529345 188.642458
+L 136.009541 116.295067
+L 150.489737 182.325874
+L 164.969933 185.781546
+L 179.450129 170.467912
+L 193.930325 172.146538
+L 208.410521 170.333321
+L 222.890717 187.553454
+L 237.370913 175.923781
+L 251.851109 181.296665
+L 266.331305 177.195084
+L 280.811501 99.45964
+L 295.291697 53.52917
+L 309.771893 185.112797
+L 324.252089 181.019715
+L 338.732286 188.545911
+L 353.212482 189.285873
+L 367.692678 172.670692
+L 382.172874 183.894098
+L 396.65307 186.011331
+L 411.133266 188.438783
+L 425.613462 107.216534
+L 440.093658 195.381448
+L 454.573854 182.725261
+L 469.05405 179.329689
+L 483.534246 182.486137
+L 498.014442 170.919392
+L 512.494638 184.705321
+L 526.974834 169.924933
+L 541.45503 183.138768
+L 555.935226 184.134966
+L 570.415422 109.057631
+L 584.895618 180.060786
+L 599.375814 170.107313
+L 613.85601 181.830625
+" clip-path="url(#p1b775525ad)" style="fill: none; stroke: #006e63; stroke-width: 1.65; stroke-linecap: square"/>
+    <defs>
+     <path id="m4254001c11" d="M 0 0.75
+C 0.198902 0.75 0.389685 0.670975 0.53033 0.53033
+C 0.670975 0.389685 0.75 0.198902 0.75 0
+C 0.75 -0.198902 0.670975 -0.389685 0.53033 -0.53033
+C 0.389685 -0.670975 0.198902 -0.75 0 -0.75
+C -0.198902 -0.75 -0.389685 -0.670975 -0.53033 -0.53033
+C -0.670975 -0.389685 -0.75 -0.198902 -0.75 0
+C -0.75 0.198902 -0.670975 0.389685 -0.53033 0.53033
+C -0.389685 0.670975 -0.198902 0.75 0 0.75
+z
+" style="stroke: #006e63"/>
+    </defs>
+    <g clip-path="url(#p1b775525ad)">
+     <use xlink:href="#m4254001c11" x="49.128365" y="165.791761" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="63.608561" y="174.061519" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="78.088757" y="185.413672" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="92.568953" y="184.838836" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="107.049149" y="184.46427" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="121.529345" y="188.642458" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="136.009541" y="116.295067" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="150.489737" y="182.325874" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="164.969933" y="185.781546" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="179.450129" y="170.467912" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="193.930325" y="172.146538" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="208.410521" y="170.333321" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="222.890717" y="187.553454" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="237.370913" y="175.923781" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="251.851109" y="181.296665" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="266.331305" y="177.195084" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="280.811501" y="99.45964" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="295.291697" y="53.52917" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="309.771893" y="185.112797" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="324.252089" y="181.019715" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="338.732286" y="188.545911" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="353.212482" y="189.285873" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="367.692678" y="172.670692" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="382.172874" y="183.894098" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="396.65307" y="186.011331" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="411.133266" y="188.438783" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="425.613462" y="107.216534" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="440.093658" y="195.381448" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="454.573854" y="182.725261" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="469.05405" y="179.329689" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="483.534246" y="182.486137" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="498.014442" y="170.919392" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="512.494638" y="184.705321" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="526.974834" y="169.924933" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="541.45503" y="183.138768" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="555.935226" y="184.134966" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="570.415422" y="109.057631" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="584.895618" y="180.060786" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="599.375814" y="170.107313" style="fill: #006e63; stroke: #006e63"/>
+     <use xlink:href="#m4254001c11" x="613.85601" y="181.830625" style="fill: #006e63; stroke: #006e63"/>
+    </g>
+   </g>
+   <g id="patch_3">
+    <path d="M 49.128365 215.04351
+L 49.128365 3.00024
+" style="fill: none; stroke: #000000; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 49.128365 215.04351
+L 613.85601 215.04351
+" style="fill: none; stroke: #000000; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="legend_1">
+    <g id="line2d_28">
+     <path d="M 58.128365 16.098678
+L 68.128365 16.098678
+L 78.128365 16.098678
+" style="fill: none; stroke: #405267; stroke-width: 1.65; stroke-linecap: square"/>
+     <g>
+      <use xlink:href="#m8324cd759c" x="68.128365" y="16.098678" style="fill: #405267; stroke: #405267"/>
+     </g>
+    </g>
+    <g id="text_20">
+     <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="86.128365" y="19.598678" transform="rotate(-0 86.128365 19.598678)">Native FP64</text>
+    </g>
+    <g id="line2d_29">
+     <path d="M 166.192428 16.098678
+L 176.192428 16.098678
+L 186.192428 16.098678
+" style="fill: none; stroke: #006e63; stroke-width: 1.65; stroke-linecap: square"/>
+     <g>
+      <use xlink:href="#m4254001c11" x="176.192428" y="16.098678" style="fill: #006e63; stroke: #006e63"/>
+     </g>
+    </g>
+    <g id="text_21">
+     <text style="font-size: 10px; font-family: 'DejaVu Sans'; text-anchor: start" x="194.192428" y="19.598678" transform="rotate(-0 194.192428 19.598678)">Compensated FP32</text>
+    </g>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p1b775525ad">
+   <rect x="49.128365" y="3.00024" width="564.727645" height="212.04327"/>
+  </clipPath>
+ </defs>
+</svg>
+<figcaption>八卡试验从同一第 96 步检查点恢复，预热 8 步。图中每条实线为同配置两轮在相同物理步的均值，阴影为两轮实测最小值至最大值。计时顺序为原生、补偿、补偿、原生。</figcaption></figure>
+<details><summary>展开八卡四轮逐步数据（毫秒，CSV）</summary><p>八卡表格采用每轮整个计时窗的经过时间除以接受步数，两轮等权。四轮分别为 681.986、566.704、589.810、683.839 ms/步。图和下列明细使用逐步计时器；独立整窗与逐步计时器的边界有微小差异。64 卡表格取逐步记录的平均。</p><pre>physical_step,native_A1_ms,compensated_B1_ms,compensated_B2_ms,native_A2_ms
+105,552.635582,606.340221,584.716788,669.496243
+106,615.078749,503.243690,624.486583,641.352912
+107,643.203423,451.498569,589.301135,647.694021
+108,635.621175,546.409122,498.792467,643.695113
+109,705.287484,493.782025,554.287850,626.688120
+110,659.245749,451.715030,564.359831,621.644931
+111,905.799836,744.313314,825.770975,891.711238
+112,616.190816,496.910157,567.534759,604.647960
+113,607.365706,544.855940,493.126720,641.499290
+114,661.661155,580.256749,574.992031,613.749116
+115,619.237841,620.131830,522.262658,659.614230
+116,615.015681,603.549584,552.729842,678.439206
+117,665.969470,510.661340,513.752712,668.011347
+118,701.890129,555.262642,558.207119,584.855039
+119,648.472931,522.675863,549.650353,605.469563
+120,686.683028,479.904389,623.830210,594.911930
+121,924.932202,814.125833,884.877901,878.565328
+122,1178.183251,1052.234185,998.488012,1181.923606
+123,706.868738,502.693177,540.410519,655.539799
+124,688.436238,569.120524,505.326470,605.482037
+125,613.747754,566.634446,450.179741,578.698138
+126,619.803201,512.900580,498.247249,636.290112
+127,709.268297,512.403303,625.977407,651.812885
+128,677.237915,491.792296,560.643742,668.190692
+129,669.644482,446.859853,589.363206,664.482819
+130,652.475145,506.393823,511.240711,607.378386
+131,897.473157,800.281659,839.322662,945.775950
+132,589.560157,443.856086,520.614097,694.707314
+133,732.180228,523.977991,537.408566,652.934489
+134,658.064045,512.741139,574.647444,670.554191
+135,631.536377,487.249161,575.968522,678.590487
+136,638.786680,573.546233,578.245284,643.270506
+137,565.985108,523.119088,523.104908,710.320388
+138,589.396501,575.692107,583.714605,711.919723
+139,659.528226,485.642654,572.577422,670.240783
+140,589.617438,589.764102,460.827462,583.444221
+141,919.161136,815.446467,810.059422,937.522874
+142,621.142775,571.466356,510.323762,698.150263
+143,597.966069,571.056836,586.953276,580.968808
+144,610.897837,509.537538,558.699813,658.382329</pre></details>
+<p><strong>显存流量限制了相同实现的上限。</strong>独立的 12 张 H200 试验中，第 9 个物理步耗时 393.16 ms。硬件计数记录 HBM 读取 3.338 TB、写入 1.499 TB，对应 12.30 TB/s，为十二卡标称带宽的 21.36%。维持相同读写量时，单凭 HBM 传输就至少需要 83.98 ms。计数运行与常规运行已逐卡核对流场、PML 和物理输出。</p></section>
+<section id="compile-wall"><h2>八卡预编译与壁面投影初值复用</h2>
+<p>八张 GH200 从同一第 96 步全域检查点启动。候选在第 97 步提前编译后续实际使用的三个方向核。20 个计时步内，临时编译从 23 次降至零。第 122 步仍按原条件触发整步重算。两轮使用相反顺序，四臂终点 Q、PML 逐位相同，每步时间步长、力与力矩、PCG 迭代次数、残差及法向滑移均一致。</p>
+<div class="wrap"><table class="wide"><thead><tr><th>正反序两轮等权平均</th><th class="num">原生</th><th class="num">提前编译</th></tr></thead><tbody><tr><td>全部 20 个计时步（第 105–124 步），ms/步</td><td class="num">715.596</td><td class="num">492.411</td></tr><tr><td>其余 18 步，排除触发原生临时编译的第 112、122 步，ms/步</td><td class="num">457.801</td><td class="num">449.021</td></tr><tr><td>从冷启动到第 124 步，共 28 步的总时间，秒</td><td class="num">133.647</td><td class="num">131.190</td></tr></tbody></table></div>
+<p>20 步窗口减少 31.2%，将启动开销纳入后，28 步总时间减少 1.8%。每张卡为提前编译花费 3.773–4.067 秒，两种统计量适用于不同的作业长度。</p>
+<p>针对壁面体积力的法向投影，求解器可用上一个已接受时间步同一 RK 阶段的法向冲量作为 PCG 初值，继续执行原方程和残差判据。在独立 H100 HBM3 上重放 20 片叶片、三个阶段的 60 次投影，迭代总数由 1802 降到 1571，其中 48 次本地耗时缩短。64 卡全域运行的 20 个叶片主卡共完成 3120 次投影，3120 次采用该初值，零初值重试 0 次。各叶片主卡平均初始残差为零初值残差的 0.76%–1.13%。局部计时及命中次数各自反映投影效率，整步收益须在同一作业下另外测量。</p></section>
+<section id="accuracy"><h2>补偿精度随流场演化而变</h2><p>32 卡短窗口结束时，候选相对原生的 Q 全域相对 L2 误差为 2.02×10⁻¹⁴，最大绝对差为 6.32×10⁻¹⁰，PML 最大差为零。原方程壁面投影的最大残差为 9.99×10⁻¹³，两臂 PCG 迭代总数分别为 7470 和 7468。</p>
+<p>另用 560 × 560 × 208 缩域、双 H200 连续推进 328 步。所有比较使用同一序列的原生 FP64 时间步；原生重复运行逐位一致。前排叶片剪切力作用区附近出现局部能量误差峰值。表内每一行单独配对原生运行。</p>
+<div class="wrap"><table class="wide"><thead><tr><th>外场通信方案</th><th class="num">终点 Q 相对 L2</th><th class="num">最大绝对差</th><th class="num">PCG 次数有差异的阶段</th></tr></thead><tbody>
+<tr><td>补偿 FP32，增量阈值 10⁻¹²</td><td class="num">4.75×10⁻⁶</td><td class="num">0.0128</td><td class="num">80</td></tr><tr><td>补偿 FP32，增量阈值为零</td><td class="num">3.59×10⁻⁶</td><td class="num">0.0131</td><td class="num">75</td></tr><tr><td>近转子用原生精度，外区阈值 10⁻⁴⁸</td><td class="num">2.77×10⁻⁵⁵</td><td class="num">2.67×10⁻⁵¹</td><td class="num">0</td></tr></tbody></table></div>
+<p>八张 H200 的独立全域试验从第 96 步推进至 360 步。含补偿通信和壁面预条件器的组合，其终点 Q 相对 L2 为 6.59×10⁻⁷。按真实密度和压力扰动分别归一化，全域相对 L2 为 6.61×10⁻⁵ 和 5.76×10⁻⁵，最大绝对差为 0.002419 和 0.002715。64 个接收点的时序相对差约为 3.2×10⁻⁹。该组合含多项改动，稀疏测点也只采到了部分空间误差。</p></section>
+<section id="model"><h2>144 分区的 48.97 ms 预算</h2><p>把同一网格分成 6 × 6 × 4 个逻辑分区，使用三个真实流场样本对 696 条有向面、三个 RK 阶段和 20 片叶片建立通信与计算依赖。候选部署为 51 台异构 Hopper 主机。独立硬件测量覆盖 144 个砖块的 432 个分区阶段，缺少对应 GPU 型号的阶段按同几何数据估计。下表各行均为依赖调度模型，单位为 ms/接受步。</p>
+<div class="wrap"><table class="wide"><thead><tr><th>固定配置或单因素假设</th><th class="num">步 104</th><th class="num">步 143</th><th class="num">步 360</th></tr></thead><tbody>
+<tr><td>初始受保护协议与区域归属</td><td class="num">51.633</td><td class="num">51.680</td><td class="num">56.731</td></tr>
+<tr><td>相同配置，仅将 RHS 载荷减半</td><td class="num">51.613</td><td class="num">51.658</td><td class="num">51.977</td></tr>
+<tr><td>相同配置，仅将网口带宽加倍</td><td class="num">50.046</td><td class="num">50.066</td><td class="num">50.171</td></tr>
+<tr><td>另选叶片归属和整砖调度，近转子精确，外区阈值 10⁻⁴⁸</td><td class="num">47.395</td><td class="num">47.359</td><td class="num">54.319</td></tr>
+<tr><td>同一位置，外区阈值 10⁻¹⁶，利用历史包长预留首包</td><td class="num">46.974</td><td class="num">46.677</td><td class="num">48.506</td></tr></tbody></table></div>
+<p>第 360 步的流场传输量更大，减半 RHS 载荷可减少模型时间 4.754 ms，而第 104 步仅减少 0.020 ms。最后一行基于三个采样点筛选，最小余量仅 0.464 ms。首阶段缺失的历史包长改按最近一帧或空预留估算，第 360 步分别为 48.243 和 48.496 ms。</p>
+<p class="verdict"><strong>144 卡的依据与缺口。</strong>模型复用了真实面值、压缩帧及局部 GPU 服务时间，但全体同步决策、编解码、同机传输和竞争仍需在实际 144 卡配置上联合测量。外区阈值 10⁻¹⁶ 的长期耦合精度也待验证。第 328 步缩域结果只支持表内已经测试的精度配置。</p></section>
+<footer>统计口径：ms/步指每个接受物理步的墙钟毫秒数。Q 相对 L2 为守恒量误差二范数除以原生参考场二范数。相对扰动误差分别以原生密度或压力相对背景的扰动范数归一化。</footer></main></body></html>

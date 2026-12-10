@@ -11,12 +11,20 @@ import weakref
 import threading
 import numpy as np
 
+try:
+    from .nvtx import nvtx_range
+except ImportError:              # loaded as a standalone file (CPU fake-CuPy tests): no NVTX ranges
+    from contextlib import nullcontext as _nullcontext
+
+    def nvtx_range(name):
+        return _nullcontext()
+
 
 _POSE_STREAMS=threading.local()
 
 # ---------------------------------------------------------------------------
-# Root-projection launch-overhead options, all opt-in through
-# PCC_IB_ROOT_FAST (comma list; empty = the default execution):
+# Root projection launch-overhead work (2026-11-07), all opt-in through
+# PCC_IB_ROOT_FAST (comma list; empty = the unchanged execution above):
 #   block=<variant>  block-Jacobi kernels with more loads in flight per thread
 #                    (same per-output FMA chain over j, same NVRTC options)
 #   iters=1          capture one PCG iteration and launch it batch_size times
@@ -25,6 +33,13 @@ _POSE_STREAMS=threading.local()
 #                    exact no-ops: alpha = 0, p = +0, x never -0)
 #   precapture       capture in the root prebuild (overlaps the fluid kernels)
 #   async            solve_device_async: no host read until PendingSolve.read
+#   prio             the root IB streams (pose assembly, prebuild, PCG) at the
+#                    device's highest stream priority (ib_side_stream)
+#   fuse             one PCG iteration in 6 fused kernels + the 3 column sums
+#                    (step_fused; bitwise the buffers of step())
+#   mega[=reserve]   one cooperative kernel per solve (ib_root_gpu_mega): block
+#                    inverse preconditioner, deterministic in-kernel dots; same
+#                    recurrence and checks, different rounding (not bitwise)
 # ---------------------------------------------------------------------------
 import os
 import math
@@ -128,11 +143,185 @@ extern "C" __global__ void __launch_bounds__(256) ib_block_rows(const double* __
 
 _FAST_KERNELS={}
 
+# ---------------------------------------------------------------------------
+# PCC_IB_ROOT_FAST=...,fuse (2026-11-30): one PCG iteration in 6 custom kernels + the 3 unchanged CuPy/CUB
+# column sums instead of 19 kernels + the sums. Every fused kernel evaluates the production expressions in
+# production order (same per-row CSR FMA chain, same j = 0..255 block chains, products and selects written
+# the same way, NVRTC options as production), so every buffer the iteration leaves behind is bitwise the one
+# of GraphPCGExecution.step (except the scratch `selected` / `lower`, which stay in shared memory).
+# ---------------------------------------------------------------------------
+_FUSED_SOURCE=r"""
+#define BS 256
+#define CH __CH__
+typedef __IDX_T__ idx_t;
+
+// ib_graph csr_three_rhs on I^T, then cp.multiply(grid, invrho[:,None]).
+extern "C" __global__ void ib_fused_it_invrho(const int rows,const int input_rows,const int* __restrict__ starts,
+    const int* __restrict__ columns,const double* __restrict__ values,const double* __restrict__ input,
+    const double* __restrict__ invrho,double* __restrict__ output) {
+  const int row=blockDim.x*blockIdx.x+threadIdx.x;
+  if(row>=rows)return;
+  double a0=0.,a1=0.,a2=0.;
+  for(int item=starts[row];item<starts[row+1];++item){
+    const int col=columns[item];const double weight=values[item];
+    a0+=weight*input[col];a1+=weight*input[col+input_rows];
+    a2+=weight*input[col+2*input_rows];
+  }
+  const double scale=invrho[row];
+  output[row]=a0*scale;output[row+rows]=a1*scale;output[row+2*rows]=a2*scale;
+}
+
+// csr_three_rhs on I (Ap), then the dot's cp.multiply(p, Ap).
+extern "C" __global__ void ib_fused_i_pap(const int rows,const int input_rows,const int* __restrict__ starts,
+    const int* __restrict__ columns,const double* __restrict__ values,const double* __restrict__ input,
+    const double* __restrict__ p,double* __restrict__ output,double* __restrict__ product) {
+  const int row=blockDim.x*blockIdx.x+threadIdx.x;
+  if(row>=rows)return;
+  double a0=0.,a1=0.,a2=0.;
+  for(int item=starts[row];item<starts[row+1];++item){
+    const int col=columns[item];const double weight=values[item];
+    a0+=weight*input[col];a1+=weight*input[col+input_rows];
+    a2+=weight*input[col+2*input_rows];
+  }
+  output[row]=a0;output[row+rows]=a1;output[row+2*rows]=a2;
+  product[row]=p[row]*a0;product[row+rows]=p[row+rows]*a1;product[row+2*rows]=p[row+2*rows]*a2;
+}
+
+// ib_graph_alpha (threads 0..2 keep its bookkeeping), ib_graph_advance, then the dot's cp.multiply(r, r).
+extern "C" __global__ void ib_fused_advance(const int n,const double* __restrict__ denom,const double* __restrict__ rz,
+    const int* __restrict__ active,long long* counts,int* invalid,double* alpha_out,const double* __restrict__ p,
+    const double* __restrict__ Ap,double* __restrict__ x,double* __restrict__ r,double* __restrict__ product) {
+  const int i=blockDim.x*blockIdx.x+threadIdx.x;
+  if(i<3){
+    const double d=denom[i];const int a=active[i];
+    int bad=invalid[i];double value=0.;
+    counts[i]=counts[i]+(a?1:0);
+    if(a){if(!(d>0.)||!isfinite(d)){bad=1;}else{value=rz[i]/d;}}
+    invalid[i]=bad;alpha_out[i]=value;
+  }
+  if(i>=3*n)return;
+  const int c=i/n;
+  const double d=denom[c];const int a=active[c];
+  double alpha=0.;
+  if(a){if(!(d>0.)||!isfinite(d)){}else{alpha=rz[c]/d;}}
+  const double x1=x[i]+p[i]*alpha;const double r1=r[i]-Ap[i]*alpha;
+  x[i]=x1;r[i]=r1;product[i]=r1*r1;
+}
+
+// One production block chain (the ib_block_cols arithmetic): a += w_j * x_j, j = 0..BS-1.
+__device__ __forceinline__ void block_chain(const double* __restrict__ m,const double* xs,
+    double& a0,double& a1,double& a2) {
+  a0=0.;a1=0.;a2=0.;
+#if __PIPE__
+  double w[CH],wn[CH];
+  #pragma unroll
+  for(int u=0;u<CH;++u)w[u]=m[u*BS];
+  #pragma unroll 1
+  for(int j0=0;j0<BS;j0+=CH){
+    if(j0+CH<BS){
+      #pragma unroll
+      for(int u=0;u<CH;++u)wn[u]=m[(j0+CH+u)*BS];
+    }
+    #pragma unroll
+    for(int u=0;u<CH;++u){
+      const double* x=xs+(j0+u)*3;
+      a0+=w[u]*x[0];a1+=w[u]*x[1];a2+=w[u]*x[2];
+    }
+    #pragma unroll
+    for(int u=0;u<CH;++u)w[u]=wn[u];
+  }
+#else
+  #pragma unroll 1
+  for(int j0=0;j0<BS;j0+=CH){
+    double w[CH];
+    #pragma unroll
+    for(int u=0;u<CH;++u)w[u]=m[(j0+u)*BS];
+    #pragma unroll
+    for(int u=0;u<CH;++u){
+      const double* x=xs+(j0+u)*3;
+      a0+=w[u]*x[0];a1+=w[u]*x[1];a2+=w[u]*x[2];
+    }
+  }
+#endif
+}
+
+// ib_graph_active (block 0), precondition(): take + valid multiply, Linv (mirror), Linv^T, the inverse_order
+// take (as the equivalent scatter through index: positions < count hold the Morton permutation), then the
+// dot's cp.multiply(r, z).
+extern "C" __global__ void __launch_bounds__(BS) ib_fused_precondition(const int count,
+    const idx_t* __restrict__ index,const bool* __restrict__ valid,const double* __restrict__ r,
+    const double* __restrict__ lower_t,const double* __restrict__ lower,double* __restrict__ unsorted,
+    double* __restrict__ z,double* __restrict__ product,int* active,const double* __restrict__ norm2,
+    const double* __restrict__ safe,const double tol) {
+  __shared__ double xs[BS*3];
+  __shared__ double ys[BS*3];
+  const int b=blockIdx.x,t=threadIdx.x;
+  if(b==0&&t<3)active[t]=active[t]&&(sqrt(norm2[t])/safe[t]>tol);
+  for(int k=t;k<BS*3;k+=BS){
+    const size_t pos=(size_t)b*BS+k/3;const int c=k%3;
+    xs[k]=r[(size_t)index[pos]+(size_t)c*count]*(double)valid[pos];
+  }
+  __syncthreads();
+  double a0,a1,a2;
+  block_chain(lower_t+(size_t)b*BS*BS+t,xs,a0,a1,a2);
+  ys[t*3]=a0;ys[t*3+1]=a1;ys[t*3+2]=a2;
+  __syncthreads();
+  block_chain(lower+(size_t)b*BS*BS+t,ys,a0,a1,a2);
+  const size_t pos=(size_t)b*BS+t;
+  unsorted[pos*3]=a0;unsorted[pos*3+1]=a1;unsorted[pos*3+2]=a2;
+  if(pos<(size_t)count){
+    const size_t i=(size_t)index[pos];
+    z[i]=a0;z[i+count]=a1;z[i+2*(size_t)count]=a2;
+    product[i]=r[i]*a0;product[i+count]=r[i+count]*a1;product[i+2*(size_t)count]=r[i+2*(size_t)count]*a2;
+  }
+}
+
+// ib_graph_beta + ib_graph_direction; the last block to finish writes beta and rz (every block reads the old rz).
+extern "C" __global__ void ib_fused_direction(const int n,const double* __restrict__ next_rz,double* rz,
+    const int* __restrict__ active,double* beta_out,const double* __restrict__ z,double* __restrict__ p,
+    unsigned int* counter) {
+  const int i=blockDim.x*blockIdx.x+threadIdx.x;
+  if(i<3*n){
+    const int c=i/n;const int a=active[c];
+    const double beta=a?next_rz[c]/rz[c]:0.;
+    p[i]=a?(z[i]+beta*p[i]):0.;
+  }
+  __shared__ bool last;
+  __syncthreads();
+  if(threadIdx.x==0){__threadfence();last=atomicAdd(counter,1u)==gridDim.x-1;}
+  __syncthreads();
+  if(last&&threadIdx.x<3){
+    const int c=threadIdx.x;const int a=active[c];
+    const double next=next_rz[c],old=rz[c];
+    beta_out[c]=a?next/old:0.;rz[c]=a?next:old;
+  }
+  if(last&&threadIdx.x==0)*counter=0u;
+}
+"""
+
+_FUSED_KERNELS={}
+
+
+def _fused_kernels(cp,index_dtype,ch,pipe):
+    """The `fuse` kernels for one device, index dtype and block chain variant (compiled once)."""
+    index_type={np.dtype(np.int64):'long long',np.dtype(np.int32):'int'}.get(np.dtype(index_dtype))
+    if index_type is None:
+        raise ValueError(f'Unsupported block index dtype {index_dtype}')
+    key=(cp.cuda.Device().id,index_type,int(ch),bool(pipe))
+    if key not in _FUSED_KERNELS:
+        source=(_FUSED_SOURCE.replace('__CH__',str(int(ch))).replace('__PIPE__','1' if pipe else '0')
+                .replace('__IDX_T__',index_type))
+        module=cp.RawModule(code=source,options=('--std=c++11',))
+        _FUSED_KERNELS[key]={name:module.get_function(f'ib_fused_{name}')
+                             for name in ('it_invrho','i_pap','advance','precondition','direction')}
+    return _FUSED_KERNELS[key]
+
+
 
 def _fast_block_runner(cp,spec,role):
     """Runner(mat, input, output) for one block product. spec: 'colsCH_rRPC[_pipe]' for both calls on the
     column layout (call 1 on the transposed mirror), or 'rows+colsCH_rRPC[_pipe]' (call 1 reads Linv rows
-    through shared-memory tiles: no mirror). Each output keeps the default kernel's chain a += w_j * x_j, j = 0..255."""
+    through shared-memory tiles: no mirror). Each output keeps production's chain a += w_j * x_j, j = 0..255."""
     rows_first=spec.startswith('rows+')
     cols=spec[5:] if rows_first else spec
     if role==1 and rows_first:
@@ -161,6 +350,20 @@ def _fast_block_runner(cp,spec,role):
     return run
 
 
+def ib_side_stream(cp):
+    """A new nonblocking stream for the root IB work (pose assembly, prebuild, PCG).
+
+    With PCC_IB_ROOT_FAST=...,prio the stream gets the device's highest priority (CUDA maps the
+    out-of-range request -1024 to it). Its small kernels are then dispatched as soon as thread blocks
+    of a large fluid kernel on the compute stream retire, instead of after that kernel's last block
+    has been dispatched (equal priorities), so host reads on these streams no longer wait for the
+    queued fluid work. Order within every stream, cross-stream events and all values are unchanged.
+    """
+    if 'prio' in fast_options():
+        return cp.cuda.Stream(non_blocking=True,priority=-1024)
+    return cp.cuda.Stream(non_blocking=True)
+
+
 def _pose_stream(cp,device_index):
     """Reuse the serial root solver's stream across moving surface poses.
 
@@ -177,6 +380,20 @@ def _pose_stream(cp,device_index):
     if key not in streams:
         with cp.cuda.Device(int(device_index)):
             streams[key]=cp.cuda.Stream(non_blocking=True)
+    return streams[key]
+
+
+def _prio_pose_stream(cp,device_index):
+    """_pose_stream for PCC_IB_ROOT_FAST=...,prio: the same per-thread, per-device reuse, with the stream at
+    the highest priority (ib_side_stream)."""
+    streams=getattr(_POSE_STREAMS,'prio_by_device',None)
+    if streams is None:
+        streams={}
+        _POSE_STREAMS.prio_by_device=streams
+    key=(id(cp),int(device_index))
+    if key not in streams:
+        with cp.cuda.Device(int(device_index)):
+            streams[key]=ib_side_stream(cp)
     return streams[key]
 
 
@@ -202,7 +419,7 @@ class GraphPCGExecution:
             # against max_block_bytes before any CPU or GPU block allocation.
             self.inverse_lower_T=cp.ascontiguousarray(self.inverse_lower.swapaxes(1,2))
             owner.inverse_lower_T=self.inverse_lower_T
-        self.stream=_pose_stream(cp,self.device_index)
+        self.stream=(_prio_pose_stream if 'prio' in fast_options() else _pose_stream)(cp,self.device_index)
         # Capture-only temporaries must not return to the application's pool:
         # another cached pose could otherwise reuse graph-referenced memory.
         self.capture_pool=cp.cuda.MemoryPool()
@@ -300,10 +517,31 @@ class GraphPCGExecution:
         spec=self.fast.get('block')
         if spec and self.index.shape[1]==256 and (self.coalesced_blocks or spec.startswith('rows+')):
             self.fast_block=(_fast_block_runner(cp,spec,1),_fast_block_runner(cp,spec,2))
+        # Opt-in `fuse`: the fused iteration (step_fused) needs the column-layout block variant with the
+        # transposed mirror (the production layout of the fast block kernels); otherwise step() is kept.
+        self._fused=None
+        if 'fuse' in self.fast and self.fast_block is not None and self.fast_block[0].mirror:
+            chain=spec[5:] if spec.startswith('rows+') else spec
+            parts=chain.split('_')
+            self._fused=_fused_kernels(cp,self.index.dtype,int(parts[0][4:]),len(parts)>2 and parts[2]=='pipe')
+            self._fused_counter=cp.zeros(1,dtype=cp.uint32)
+        self._iteration=self.step if self._fused is None else self.step_fused
+        # Opt-in `mega` (ib_root_gpu_mega): one cooperative kernel per solve, block inverse preconditioner,
+        # deterministic in-kernel dot products. Built here, i.e. on the constructor's stream (the root
+        # prebuild's side stream), before the ready event below orders it before the solver stream.
+        self._mega=None
+        self.parity_tolerance=1e-12
+        self.parity_message='Raw preconditioner differs from unchanged Linv.T@Linv operation'
+        if 'mega' in self.fast:
+            from .ib_root_gpu_mega import MegaPCG
+            value=self.fast['mega']
+            self._mega=MegaPCG(self,reserve=32 if value=='1' else int(value))
+            self.parity_tolerance=1e-10
+            self.parity_message='PCG megakernel block-inverse product differs from CuPy M @ b'
         if 'async' in self.fast:
             # cupyx caches has_canonical_format per matrix after one check kernel and a host read; the first
-            # verification matmul of a pose otherwise does that read after the queued PCG batches, so the host
-            # waits for them. Checking here (constructor stream: the root prebuild's side stream) only
+            # verification matmul of a pose otherwise does that read after the queued PCG batches (16 ms/step of
+            # host waiting on B200). Checking here (constructor stream: the root prebuild's side stream) only
             # caches the flag; the matrices and every product are unchanged.
             owner.I.has_canonical_format
             owner.IT.has_canonical_format
@@ -351,6 +589,27 @@ class GraphPCGExecution:
         self.precondition();self.dot(b['r'],b['z'],s['next_rz'])
         self.beta_kernel(s['next_rz'],s['rz'],self.active,s['beta'],s['rz'])
         self.direction_kernel(b['z'],b['p'],s['beta'],self.active,b['p'])
+
+    def step_fused(self):
+        """step() with PCC_IB_ROOT_FAST=...,fuse: the same recurrence, expressions and CuPy/CUB column sums,
+        in 6 fused kernels plus the 3 sums (see _FUSED_SOURCE); bitwise the buffers step() leaves behind."""
+        cp=self.cp;b=self.buffer;s=self.scalars;k=self._fused
+        n,m=self.count,self.active_count
+        rows=((m+255)//256,);markers=((n+255)//256,);flat=((3*n+255)//256,);threads=(256,)
+        k['it_invrho'](rows,threads,(np.int32(m),np.int32(n),self.IT.indptr,self.IT.indices,self.IT.data,
+            b['p'],self.invrho,self.grid))
+        k['i_pap'](markers,threads,(np.int32(n),np.int32(m),self.I.indptr,self.I.indices,self.I.data,
+            self.grid,b['p'],b['Ap'],b['product']))
+        cp.sum(b['product'],axis=0,out=s['denom'])
+        k['advance'](flat,threads,(np.int32(n),s['denom'],s['rz'],self.active,self.counts,self.invalid,
+            s['alpha'],b['p'],b['Ap'],b['x'],b['r'],b['product']))
+        cp.sum(b['product'],axis=0,out=s['norm2'])
+        k['precondition']((self.index.shape[0],),threads,(np.int32(n),self.index,self.valid,b['r'],
+            self.inverse_lower_T,self.inverse_lower,self.unsorted,b['z'],b['product'],self.active,
+            s['norm2'],s['safe'],np.float64(self.inner_rtol)))
+        cp.sum(b['product'],axis=0,out=s['next_rz'])
+        k['direction'](flat,threads,(np.int32(n),s['next_rz'],s['rz'],self.active,s['beta'],b['z'],b['p'],
+            self._fused_counter))
 
     def csr_product(self,matrix,value,out):
         self.row_kernel(((matrix.shape[0]+255)//256,),(256,),
@@ -502,8 +761,8 @@ class GraphPCGExecution:
 
 
     # ------------------------------------------------------------------
-    # Opt-in execution (fast_options): these methods reuse the ones above in
-    # the same order with fewer host reads.
+    # 2026-11-07 opt-in execution (fast_options). The methods above are
+    # unchanged; these reuse them in the same order with fewer host reads.
     # ------------------------------------------------------------------
     @property
     def fast_execution(self):
@@ -514,14 +773,15 @@ class GraphPCGExecution:
         (precapture: from the root prebuild while the fluid kernels still run). The next _initialize_device
         rewrites every buffer the warm-up step wrote before any use."""
         cp=self.cp
-        if self.fast_graph is not None:
+        if self.fast_graph is not None or self._mega is not None:
             return
         with cp.cuda.Device(self.device_index),self.stream:
             with cp.cuda.using_allocator(self.capture_pool.malloc):
-                self.step();self.stream.synchronize()
+                with nvtx_range("ib:pcg_warmup"):
+                    self._iteration();self.stream.synchronize()
                 self.stream.begin_capture()
                 try:
-                    for _ in range(self.graph_iterations):self.step()
+                    for _ in range(self.graph_iterations):self._iteration()
                     self.fast_graph=self.stream.end_capture()
                 except Exception as error:
                     try:self.stream.end_capture()
@@ -534,7 +794,7 @@ class GraphPCGExecution:
 
     def _predicted_batches(self):
         """Full batches launched before the first convergence read: the previous solve's iteration count on
-        this device plus three iterations of margin (predict); otherwise one, the default loop's first read."""
+        this device plus three iterations of margin (predict); otherwise one, the original first read."""
         if self.max_iterations<self.batch_size:
             return 0
         hint=_ITERATION_HINT.get(self.device_index)
@@ -543,15 +803,16 @@ class GraphPCGExecution:
         return max(1,min(self.max_iterations//self.batch_size,-(-(hint+3)//self.batch_size)))
 
     def _continue_batches(self,launched):
-        """The default batch loop from batch `launched` on, with its host read after every batch."""
+        """The original batch loop from batch `launched` on, with its host read after every batch."""
         cp=self.cp
         for first in range(launched*self.batch_size,self.max_iterations,self.batch_size):
             remaining=min(self.batch_size,self.max_iterations-first)
-            if remaining==self.batch_size:self._launch_batch()
-            else:
-                for _ in range(remaining):self.step()
-            if not bool(cp.any(self.active)):
-                return
+            with nvtx_range("ib:pcg_continue"):
+                if remaining==self.batch_size:self._launch_batch()
+                else:
+                    for _ in range(remaining):self._iteration()
+                if not bool(cp.any(self.active)):
+                    return
         raise RuntimeError('CUDA Graph PCG reached unchanged maximum iterations')
 
     def _parity_device(self):
@@ -570,7 +831,7 @@ class GraphPCGExecution:
         return columns,relative
 
     def _info(self,counts,columns,relative):
-        """solve_device's info dict; graph batches = the default loop's count (the batch holding the last
+        """solve_device's info dict; graph batches = the original loop's count (the batch holding the last
         active iteration), whatever number of no-op batches the predicted launch added."""
         cp=self.cp
         counts=np.asarray(counts,dtype=np.int64)
@@ -601,17 +862,28 @@ class GraphPCGExecution:
             produced=cp.cuda.Event();produced.record(cp.cuda.get_current_stream())
             self.stream.wait_event(produced)
         with cp.cuda.Device(self.device_index),self.stream:
-            self._initialize_device(rhs,rho)
-            if self.preconditioner_parity_relative is None:
-                self.preconditioner_parity_relative=float(self._parity_device())
-                if not np.isfinite(self.preconditioner_parity_relative) or self.preconditioner_parity_relative>1e-12:
-                    raise RuntimeError('Raw preconditioner differs from unchanged Linv.T@Linv operation')
-            if self.fast_graph is None:
-                self.capture();self._initialize_device(rhs,rho)
-            launched=self._predicted_batches()
-            for _ in range(launched):self._launch_batch()
-            if launched==0 or bool(cp.any(self.active)):
-                self._continue_batches(launched)
+            if self._mega is not None:
+                # One cooperative kernel; the parity check reads z = M r of the final r.
+                self._mega.solve(rhs,rho)
+                launched=-(-self.max_iterations//self.batch_size)
+                if self.preconditioner_parity_relative is None:
+                    self.preconditioner_parity_relative=float(self._mega.parity_device())
+                    if not np.isfinite(self.preconditioner_parity_relative) or self.preconditioner_parity_relative>self.parity_tolerance:
+                        raise RuntimeError(self.parity_message)
+                if bool(cp.any(self.active)):
+                    self._continue_batches(launched)
+            else:
+                self._initialize_device(rhs,rho)
+                if self.preconditioner_parity_relative is None:
+                    self.preconditioner_parity_relative=float(self._parity_device())
+                    if not np.isfinite(self.preconditioner_parity_relative) or self.preconditioner_parity_relative>1e-12:
+                        raise RuntimeError('Raw preconditioner differs from unchanged Linv.T@Linv operation')
+                if self.fast_graph is None:
+                    self.capture();self._initialize_device(rhs,rho)
+                launched=self._predicted_batches()
+                for _ in range(launched):self._launch_batch()
+                if launched==0 or bool(cp.any(self.active)):
+                    self._continue_batches(launched)
             columns,relative=self._verification_device()
             if bool(cp.any(self.invalid)) or not bool(cp.all(cp.isfinite(columns)&(columns<=self.tolerance))):
                 raise RuntimeError('CUDA Graph PCG failed original-operator/curvature verification; no fallback')
@@ -632,13 +904,24 @@ class GraphPCGExecution:
             produced=cp.cuda.Event();produced.record(caller)
             self.stream.wait_event(produced)
         with cp.cuda.Device(self.device_index),self.stream:
-            self._initialize_device(rhs,rho)
-            parity=self._parity_device() if self.preconditioner_parity_relative is None else None
-            if self.fast_graph is None:
-                self.capture();self._initialize_device(rhs,rho)
+            if self._mega is not None:
+                with nvtx_range("ib:pcg_mega"):
+                    self._mega.solve(rhs,rho)
+                    parity=self._mega.parity_device() if self.preconditioner_parity_relative is None else None
+                # Every iteration up to the maximum has run (or the solve stopped): a still active column
+                # makes PendingSolve.resume raise the original maximum-iteration error.
+                with nvtx_range("ib:pcg_outcome"):
+                    return self._enqueue_outcome(caller,rhs_ok,rho_ok,parity,-(-self.max_iterations//self.batch_size))
+            with nvtx_range("ib:pcg_init"):
+                self._initialize_device(rhs,rho)
+                parity=self._parity_device() if self.preconditioner_parity_relative is None else None
+                if self.fast_graph is None:
+                    self.capture();self._initialize_device(rhs,rho)
             launched=self._predicted_batches()
-            for _ in range(launched):self._launch_batch()
-            return self._enqueue_outcome(caller,rhs_ok,rho_ok,parity,launched)
+            with nvtx_range(f"ib:pcg_batches x{launched}"):
+                for _ in range(launched):self._launch_batch()
+            with nvtx_range("ib:pcg_outcome"):
+                return self._enqueue_outcome(caller,rhs_ok,rho_ok,parity,launched)
 
     def _enqueue_outcome(self,caller,rhs_ok,rho_ok,parity,launched):
         """(on the solver stream) verification + packed device flags, then the caller-stream hand-off."""
@@ -670,9 +953,9 @@ class PendingSolve:
         self.result=None
 
     def read(self,values):
-        """solve_device's checks in solve_device's order on the host copy: True when complete and verified
+        """The original checks in their original order on the host copy: True when complete and verified
         (``result`` = solve_device's return tuple), False when the predicted batches had not converged
-        (continue with resume()). Raises solve_device's exceptions."""
+        (continue with resume()). Raises the original exceptions."""
         exe=self.execution
         values=np.asarray(values,dtype=np.float64)
         active,rhs_ok,rho_ok,invalid,columns_ok,parity,relative=(float(v) for v in values[:7])
@@ -682,8 +965,8 @@ class PendingSolve:
             raise ValueError("Expected positive finite active-cell density")
         if self.parity_checked:
             exe.preconditioner_parity_relative=parity
-            if not np.isfinite(parity) or parity>1e-12:
-                raise RuntimeError('Raw preconditioner differs from unchanged Linv.T@Linv operation')
+            if not np.isfinite(parity) or parity>getattr(exe,'parity_tolerance',1e-12):
+                raise RuntimeError(getattr(exe,'parity_message','Raw preconditioner differs from unchanged Linv.T@Linv operation'))
         if active:
             return False
         if invalid or not columns_ok:
@@ -694,7 +977,7 @@ class PendingSolve:
         return True
 
     def resume(self):
-        """The rest of the default batch loop (a host read after every batch), then a new PendingSolve."""
+        """The rest of the original batch loop (a host read after every batch), then a new PendingSolve."""
         exe=self.execution;cp=exe.cp
         with cp.cuda.Device(exe.device_index),exe.stream:
             exe._continue_batches(self.launched)

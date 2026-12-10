@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pycartcaas"
-version = "0.1.0.dev20261129"
+version = "0.1.0.dev20261209"
 description = "Python/GPU high-order finite-difference CFD/CAA solver on Cartesian grids (2-D solver and distributed multi-GPU 3-D solver)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -28,6 +28,9 @@ test = ["pytest>=7"]
 
 [tool.setuptools.packages.find]
 include = ["pycartcaas*"]
+
+[tool.setuptools.package-data]
+"pycartcaas.core3d" = ["native/*.cpp", "native/*.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

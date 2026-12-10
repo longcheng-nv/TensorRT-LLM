@@ -96,15 +96,17 @@ def refine_case(spec, factor, *, end_time=5., world_size=8, profile="validation"
         raise ValueError("end_time and world_size must be positive")
     result = deepcopy(spec)
     cfg = result["config"]
+    from .config import CaseConfig3D
+    base = CaseConfig3D.from_dict(cfg,backend='torch')
     original_spacing = [cfg[length] / cfg[n] for length, n in (("length_x", "nx"), ("length_y", "ny"), ("length_z", "nz"))]
     for key in ("nx", "ny", "nz"):
         cfg[key] *= factor
-    cfg["sponge_cells"] = cfg.get("sponge_cells", 0) * factor
-    if cfg.get('pml_cells') is not None:cfg['pml_cells']*=factor
-    # File dictionaries without a boundary name are sponge cases (as in CaseConfig3D.from_dict).
-    cfg.setdefault('boundary_condition','sponge')
+    cfg["boundary_condition"] = base.boundary_condition
+    cfg["sponge_cells"] = base.sponge_cells * factor
+    if base.boundary_condition=='nonlinear_pml':
+        cfg['pml_cells']=base.absorbing_cells * factor
     cfg["backend"], cfg["device"] = "torch", "cuda:0"
-    # The refined case runs eagerly; compilation stays an explicit opt-in.
+    # Compilation is opt-in until this distributed shape's eager parity gate.
     cfg["compile_rhs"] = False
     h = min(original_spacing) / factor
     result["surface_edge"] = 1.15 * h
@@ -141,16 +143,30 @@ def _measured_surface(geometry_json, hs, file_geometry):
     return mesh.quality_report()
 
 
-def _surface_estimate(spec, h, assumptions, measure=False):
+@lru_cache(maxsize=8)
+def _measured_bodies(bodies_json):
+    from .bodies import build_bodies_mesh
+    return build_bodies_mesh(json.loads(bodies_json)).quality_report()
+
+
+def _surface_estimate(spec, h, assumptions, measure=False, *, grid_shape=None):
     geometry = spec.get("geometry", {})
+    bodies = spec.get("bodies")
     hs = float(spec.get("surface_edge", 1.15 * h))
     if not math.isfinite(hs) or hs <= 0:
         raise ValueError("surface_edge must be positive and finite")
-    if not isinstance(geometry, dict) and not measure:
+    if bodies is not None and not measure:
+        return {"available": False, "reason": "A multi-body surface requires measure_surface=True with its sources available."}
+    if bodies is None and not isinstance(geometry, dict) and not measure:
         return {"available": False, "reason": "File geometry requires measured surface_marker_count/surface_area or measure_surface=True with its source available."}
-    kind = geometry.get("type", geometry.get("kind")) if isinstance(geometry, dict) else "file"
+    kind = "multi_body" if bodies is not None else (geometry.get("type", geometry.get("kind")) if isinstance(geometry, dict) else "file")
     measured = None
-    if measure:
+    if bodies is not None:
+        # Every body meshed exactly as the run does (its own edge and placement), then summed.
+        measured = deepcopy(_measured_bodies(json.dumps({"bodies": bodies, "surface_edge": hs}, sort_keys=True)))
+        markers = measured.get("quadrature_points",measured["vertices"])
+        area = measured.get("quadrature_area",measured["surface_area"])
+    elif measure:
         measured = deepcopy(_measured_surface(json.dumps(geometry, sort_keys=True), hs, not isinstance(geometry, dict)))
         markers, area = measured["vertices"], measured["surface_area"]
     elif kind == "sphere":
@@ -202,7 +218,8 @@ def _surface_estimate(spec, h, assumptions, measure=False):
     csr_it = (scalar + index) * nnz_i + index * (active + 1)
     gram = (scalar + index) * nnz_g + index * (markers + 1)
     factor = (scalar + index) * nnz_lu + 2 * index * (markers + 1)
-    moving = any(float(value) != 0 for value in spec.get("omega", [0, 0, 0]))
+    moving = any(float(value) != 0 for value in spec.get("omega", [0, 0, 0])) or any(
+        float(value) != 0 for body in bodies or () for value in body.get("omega", [0, 0, 0]))
     poses = 2 if moving else 1
     replicated_host = poses * (csr_i + csr_it + 4 * scalar * active + 8 * scalar * markers)
     root_host = replicated_host + poses * (gram + math.ceil(assumptions.root_factor_workspace_multiplier * factor) + 12 * scalar * markers + 4 * scalar * active)
@@ -220,6 +237,24 @@ def _surface_estimate(spec, h, assumptions, measure=False):
             "dense_surface_matrix_allocated": False, "flow_communication": "compact_active_support_only",
             "dense_marker_matrix_bytes_not_allocated": scalar * markers ** 2,
             "note": "Root-only sparse LU/PCG is not divided by GPU count. Fill/workspace are estimates; root CPU memory and moving-geometry rebuild time must be measured. No dense marker-squared Gram is required by distributed IB."}
+    if spec.get('ib_wall_model') is not None:
+        # Whole-surface upper estimates per rank until a measured slab support
+        # distribution is available. The wall law samples on its own stencil
+        # and spreads on a second stencil, one pair per cached pose.
+        caches = poses * (csr_i + csr_it + 2*(3*8 + 3*scalar)*active
+                          + (2*8 + 7*scalar)*markers)
+        scratch = scalar * (32*markers + 24*active)
+        result['wall_model_cached_stencils_and_pose_bytes'] = caches
+        result['wall_model_scratch_bytes_per_rank_envelope'] = scratch
+        result['device_compact_buffer_bytes_per_rank_envelope'] += caches + scratch
+    use_gpu_normals = (spec.get('ib_gpu_projection') and
+                       (spec.get('ib_wall_model') is not None or not spec['config'].get('ns_flag')))
+    if use_gpu_normals:
+        from .ib_stencil_gpu import BITMAP_BUDGET
+        # Packed occupancy and its prefix, plus one conservative full-size scan workspace.
+        bitmap = BITMAP_BUDGET if grid_shape is None else min(BITMAP_BUDGET, 8*((math.prod(grid_shape)+31)//32)+4)
+        result['pose_bitmap_scan_bytes_per_rank_envelope'] = 2 * bitmap
+        result['device_compact_buffer_bytes_per_rank_envelope'] += 2 * bitmap
     if spec.get('ib_linear_solver') == 'root_gpu':
         dense_limit = spec.get('ib_root_gpu_dense_limit', 2048)
         block_size = spec.get('ib_root_gpu_block_size', 256)
@@ -235,7 +270,7 @@ def _surface_estimate(spec, h, assumptions, measure=False):
         if type(coalesced) is not bool or (coalesced and graph != 8):
             raise ValueError('root_gpu coalesced_blocks requires a boolean and graph_batch_size8')
         dense = markers <= dense_limit
-        if graph and (dense or not spec['config'].get('ns_flag')):
+        if graph and (dense or not spec['config'].get('ns_flag') or spec.get('ib_wall_model') is not None):
             raise ValueError('root_gpu graph8 requires large exact NS strategy')
         if spec.get('ib_density_mode', 'exact') != 'exact':
             raise ValueError('root_gpu planning requires exact density')
@@ -250,7 +285,20 @@ def _surface_estimate(spec, h, assumptions, measure=False):
         dense_workspace = poses * 6 * matrix_bytes
         block_workspace = poses * (4 * block_bytes + mirror_bytes)
         scratch_vectors = poses * scalar * (24 * markers + 8 * active)
-        root_gpu_peak = poses * (csr_i + csr_it) + dense_workspace + block_workspace + scratch_vectors
+        gram_workspace = 0
+        if spec.get('ib_gpu_projection') and not dense:
+            from .ib_gpu_kernels import GRAM_WORKSPACE_BYTES, GRAM_ROW_NEIGHBORS
+            gram_workspace = min(GRAM_WORKSPACE_BYTES, markers * (12 * GRAM_ROW_NEIGHBORS + 4))
+        # A per-body root can fall below the dense threshold even for a large assembly.
+        group_dense = poses * 6 * scalar * min(markers, dense_limit)**2 if spec.get('ib_root') == 'per_body' else 0
+        normal_workspace = 0
+        if use_gpu_normals and not dense:
+            from .ib_normal_gpu import NORMAL_MATRIX_BUDGET
+            ptr_bytes = 4*(markers+1)
+            couplings = markers * min(markers, GRAM_ROW_NEIGHBORS)
+            normal_workspace = poses * min(NORMAL_MATRIX_BUDGET, ptr_bytes + 12*couplings) + ptr_bytes
+        setup_workspace = max(group_dense, dense_workspace + block_workspace + gram_workspace + normal_workspace)
+        root_gpu_peak = poses * (csr_i + csr_it) + setup_workspace + scratch_vectors
         result.update(root_gpu_strategy='small_dense' if dense else 'spatial_block_pcg',
                       root_gpu_dense_limit=dense_limit, root_gpu_block_size=block_size,
                       root_gpu_max_block_bytes=block_limit, root_gpu_graph_batch_size=graph,
@@ -262,6 +310,9 @@ def _surface_estimate(spec, h, assumptions, measure=False):
                       root_gpu_dense_matrix_bytes_per_pose=matrix_bytes,
                       root_gpu_dense_workspace_envelope_bytes=dense_workspace,
                       root_gpu_block_workspace_envelope_bytes=block_workspace,
+                      root_gpu_gram_row_workspace_bytes=gram_workspace,
+                      root_gpu_normal_matrix_workspace_envelope_bytes=normal_workspace,
+                      root_gpu_per_group_dense_workspace_envelope_bytes=group_dense,
                       dense_surface_matrix_allocated=dense,
                       dense_marker_matrix_bytes_not_allocated=0 if dense else scalar * markers ** 2,
                       root_host_peak_envelope_bytes=replicated_host + poses * (gram + block_bytes + 12 * scalar * markers + 4 * scalar * active),
@@ -285,6 +336,15 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
     values=dict(spec['config'])
     values.setdefault('backend','torch')
     configuration=CaseConfig3D.from_dict(values)
+    if configuration.wall_refinement is not None:
+        from .mesh import is_wall_mesh,wall_config,case_wall_config
+        if not is_wall_mesh(configuration.mesh):
+            option=json.loads(configuration.wall_refinement)
+            if all(axis in option.get("regions",{}) for axis in option["axes"]):
+                configuration=wall_config(configuration)
+            else:
+                from .bodies import build_case_mesh
+                configuration=case_wall_config(configuration,build_case_mesh(spec),spec)
     cfg=asdict(configuration)
     prefetch = spec.get('ib_geometry_prefetch', False)
     coalesced = spec.get('ib_root_gpu_coalesced_blocks', False)
@@ -305,13 +365,14 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
         'streamed_one_direction_flux_scalar_outputs': 10 if configuration.streamed_energy_rhs else None,
         'peak_envelope_discounted_for_optimizations': False,
         'scope': 'Code-level schedules only. Historical memory headroom/allocator multipliers remain unchanged; future GPU warmup, output and communication validation are required.'}
-    # These schedules enter the fingerprint only when enabled, so a calibration
-    # of a configuration that does not use them keeps the same fingerprint.
+    # Later schedules enter the fingerprint only when enabled, so calibrations
+    # of configurations that do not use them keep their historical fingerprint.
     for name in ('persistent_rk_buffers', 'compact_pml_aux', 'fused_energy_kernels'):
         if getattr(configuration, name):
             execution_options[name] = True
-    pml=(configuration.boundary_condition=='nonlinear_pml' and configuration.absorbing_cells>0
-         and configuration.pml_sigma_max>0 and len(configuration.periodic_axes)<3)
+    from .pml import pml_enabled,side_axis,transported_axes
+    pml=pml_enabled(configuration)
+    z_transport=pml and 2 in transported_axes(configuration)
     if pml:
         for n,name in zip((configuration.nx,configuration.ny,configuration.nz),('x','y','z')):
             if name not in configuration.periodic_axes and (configuration.absorbing_cells<4 or 2*configuration.absorbing_cells>=n):
@@ -332,13 +393,19 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
     if planes is not None:
         # Explicit execution decomposition (distributed_harness z_slab_planes): plan each slab.
         planes = [int(p) for p in planes]
+        if configuration.wall_refinement is not None and all(p>0 for p in planes):
+            from .mesh import refined_slab_counts
+            planes=refined_slab_counts(configuration,planes)
         if len(planes) != world_size or sum(planes) != nz:
             raise ValueError("z_slab_planes must list one plane count per rank summing to nz")
     if (min(planes) if planes is not None else owned_base) < halo_width:
         raise ValueError("Each rank must own at least halo_width z layers; this runner does not use multihop thin-slab halos")
     spacing = [lengths[i] / dims[i] for i in range(3)]
     h = min(spacing)
-    surface = _surface_estimate(spec, h, a, measure=measure_surface)
+    if configuration.wall_refinement is not None:
+        from .mesh import wall_ib_spacing
+        h=min(wall_ib_spacing(configuration))
+    surface = _surface_estimate(spec, h, a, measure=measure_surface, grid_shape=dims)
     if hardware is None:
         hardware = {"source": "unmeasured planning default; replace using query_gpu_inventory", "gpus": [
             {"index": i, "name": "B200 planning capacity", "total_bytes": 183359 * MIB, "free_bytes": None} for i in range(world_size)]}
@@ -370,9 +437,9 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
             'basis':'Compiled energy/PML evaluators call finish(..., gradient(fields), ...) one direction at a time. With no autograd, the15-field gradient argument dies when finish returns; directional outputs are owned-state buffers already budgeted separately. Eager named gradients may overlap on reassignment, so its previous75-scalar envelope is retained.',
             'base_fields_auxiliary_buffers_allocator_and_headroom_unchanged':True,
             'measured_warmup_still_required':True}
-    # The inventory above is the summed envelope of all buffers. Only the
-    # explicit compiled low-storage driver is modelled by non-overlapping
-    # phases; eager updates and other operators keep the summed envelope.
+    # The historical inventory above is intentionally unchanged. Only the
+    # explicit compiled low-storage driver has reviewed non-overlapping
+    # phases. Eager updates/other operators retain the old summed envelope.
     phase_selected=bool(configuration.low_memory_rk and cfg['backend']=='torch' and
                         cfg['compile_rhs'] and cfg['ns_flag'] and
                         cfg['viscous_scheme']=='energy_stable' and pml)
@@ -402,8 +469,8 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
     # Persistent-register schedule (persistent_rk_buffers + streamed operator):
     # owned conservative registers q0/stage/RHS, two auxiliary registers (the
     # auxiliary RHS is consumed by its fused stage update), optionally stored
-    # only on the PML layers. Counts are the measured live buffers of this
-    # schedule plus a reserve.
+    # only on the PML layers. Counts are the measured liveness of
+    # output/three_dimensional/memory_optimization_20261102 plus reserve.
     persistent_selected=bool(phase_selected and configuration.persistent_rk_buffers and
                              configuration.streamed_energy_rhs)
     if persistent_selected:
@@ -446,14 +513,16 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
         auxiliary_work=auxiliary*(a.owned_pml_state_buffers-1)
         profile_bytes=(nx+ny+owned+2*halo_width)*a.scalar_bytes if pml else 0
         device_surface = surface.get("device_compact_buffer_bytes_per_rank_envelope", 0)
-        # The IB root solver lives on the ib_root rank; 'auto' (chosen later from the body's z band)
-        # is charged to every rank, conservatively.
+        # Automatic or per-body roots are chosen later from the swept bands.
+        # Reserve the full envelope on each candidate rank.
         ib_root = spec.get('ib_root', 0)
-        charged = ib_root == 'auto' or (not isinstance(ib_root, bool) and ib_root == rank)
+        charged = ib_root in ('auto', 'per_body') or (not isinstance(ib_root, bool) and ib_root == rank)
         root_gpu_surface = surface.get('root_gpu_peak_envelope_bytes', 0) if charged else 0
         neighbors = 0 if world_size == 1 else (2 if periodic_z else int(rank > 0) + int(rank < world_size - 1))
         face = halo_width * nx * ny * 5 * a.scalar_bytes
         halo_staging = 2 * neighbors * face
+        strip_plane = configuration.absorbing_cells*(ny if side_axis(configuration)==0 else nx) if z_transport else 0
+        auxiliary_send = neighbors*2*strip_plane*halo_width*5*a.scalar_bytes
         axes_bytes = sum(dims) * a.scalar_bytes
         legacy_tensor = owned_q + owned_work + auxiliary + auxiliary_work + profile_bytes + sum(pad_bytes.values()) + sponge + device_surface + root_gpu_surface + halo_staging + axes_bytes
         phase_bytes=None
@@ -479,6 +548,11 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
                 'replicated_1d_axes':axes_bytes,'compact_surface_device_buffers_envelope':device_surface,
                 'root_gpu_surface_solver_envelope':root_gpu_surface}
             tensor=sum(components.values())
+        if strip_plane:
+            # Two strip corrections survive the base RHS. One padded strip and its send/receive buffers are live at a time.
+            strip_work=(4*owned+2*halo_width+2*neighbors*halo_width)*strip_plane*5*a.scalar_bytes
+            components['pml_tangential_strip_work']=strip_work
+            tensor+=strip_work
         if configuration.overlap_halo:
             # Extra owned XY/interior/edge outputs: retain a conservative
             # allowance rather than claiming an unmeasured lower CUDA peak.
@@ -506,6 +580,7 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
             "estimated_within_budget": peak <= budget,
             "estimated_budget_remaining_bytes": budget - peak,
             "halo_send_bytes_per_exchange": neighbors * face,
+            "pml_auxiliary_send_bytes_per_rhs":auxiliary_send,
             "halo_send_plus_receive_bytes_per_exchange": 2 * neighbors * face,
             "owned_checkpoint_q_bytes": owned_q,
             "owned_checkpoint_pml_auxiliary_bytes":auxiliary,
@@ -548,7 +623,7 @@ def plan_resources(spec, world_size=8, *, hardware=None, halo_width=6, calibrati
             "world_size": world_size, "partition_axis": "z", "halo_width": halo_width,
             "global_shape_xyz": dims, "spacing_xyz": spacing, "global_cells": math.prod(dims),
             "boundary_condition":cfg['boundary_condition'],"pml_auxiliary_enabled":pml,
-            "pml_auxiliary_halo_exchange":False,
+            "pml_auxiliary_halo_exchange":world_size>1 and z_transport,
             "cells_per_reference_length_xyz": [cfg.get("reference_length", 1.) / x for x in spacing],
             "assumptions": asdict(a), "padded_scalar_field_counts": padded_components,
             "padded_counts_interpretation":('Historical per-operation inventory, not summed in selected low-memory phase model.' if phase_selected else 'Historical simultaneous-allocation envelope.'),
@@ -747,7 +822,12 @@ def main(argv=None):
     if args.case is None or args.output is None:
         parser.error("case and --output are required unless --write-recommendations is selected")
     calibration = json.loads(args.calibration.read_text()) if args.calibration else None
-    plan = plan_resources(json.loads(args.case.read_text()), args.ranks, hardware=query_gpu_inventory() if args.probe_gpus else None,
+    case_spec=json.loads(args.case.read_text())
+    option=case_spec.get("config",{}).get("wall_refinement")
+    if option is not None and option is not False:
+        from .bodies import resolve_case_paths
+        resolve_case_paths(case_spec,args.case)
+    plan = plan_resources(case_spec, args.ranks, hardware=query_gpu_inventory() if args.probe_gpus else None,
                           halo_width=args.halo, calibration=calibration, measure_surface=args.measure_surface)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(plan, indent=2, allow_nan=False) + "\n")

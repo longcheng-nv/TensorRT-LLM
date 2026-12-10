@@ -1,21 +1,11 @@
-"""Device pose (opt-in ``PCC_IB_ROOT_FAST=...,devpose``, root only): a pose's delta operators assembled on the
-root's GPU.
+"""Device assembly of compact delta operators from the reference per-axis weights.
 
-The CPU pose (ib_geometry_prefetch.prepare_pose -> ib.build_delta_operators) costs tens of milliseconds per pose;
-the root waits for it at the start of every SSPRK stage with a new pose. Here the prefetch worker keeps only the
-per-axis part on the CPU (prepare_pose_part: the rigid motion, the per-axis compact indices and one-dimensional
-weights with the exact libm calls, the same grid-edge checks; a few ms) and the root's GPU forms the rest
-(finish_device_pose): the tensor-product weights, the active cells, the CSR interpolation, its transpose, the active
-cell coordinates and the partition error. Every array equals the CPU builder's bit for bit (non-periodic axes):
-  - the weights keep NumPy's (w_z * w_y) * w_x order and the exact `> 0` filter;
-  - the CSR keeps the marker, z, y, x entry order, the sorted unique active cells (bitmap over the support box, as
-    ib._support_columns) and SciPy's int32 index arrays;
-  - the transpose is the cuSPARSE csr2csc also used by the device root preparation (rows ascending inside every
-    column, as SciPy's csr_tocsc);
-  - the partition error's row sums follow np.add.reduceat (first entry + NumPy's pairwise sum of the rest, checked
-    against NumPy 2.3.5), so max |sum - 1| is the same number.
-Anything outside that scope (periodic axes, a root that does not own every support cell, int32 overflow, a support
-box above max_box_bytes) uses the CPU pose (prepare_pose) instead.
+For large nonperiodic normal projections the root builds all columns, and participating
+nonroots build only columns inside their z slab. The packed bitmap and tensor products
+are implemented in ib_stencil_gpu. Full-velocity root projection also supports the
+opt-in devpose builder on uniform axes when the root owns the complete support.
+Both paths preserve positive entries in marker/z/y/x order. Oversize boxes use the
+host builder. Complete normal rows are checked against the constant partition.
 """
 from __future__ import annotations
 
@@ -24,81 +14,56 @@ import math
 import numpy as np
 
 
-def axis_part(points, axes, areas, distribution_flag=105, periodic_axes=()):
-    """ib.build_delta_operators up to the tensor product: the same validation, the same per-axis arithmetic (copied
-    statement by statement) and the support box of ib._support_columns."""
-    from .ib import _SUPPORT
-    from ..core2d.ib import distribution_1d
-    if distribution_flag not in _SUPPORT:
-        raise ValueError(f"Unsupported distribution_flag {distribution_flag}")
-    pts = np.asarray(points, dtype=np.float64)
-    darea = np.asarray(areas, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0 or not np.isfinite(pts).all():
-        raise ValueError("Boundary points must be a finite nonempty (N,3) array")
-    if darea.shape != (len(pts),) or not np.isfinite(darea).all() or np.any(darea <= 0):
-        raise ValueError("Each boundary point needs a positive finite surface area")
-    xyz = tuple(np.asarray(a, dtype=np.float64) for a in axes)
-    if len(xyz) != 3:
-        raise ValueError("axes must contain x,y,z arrays")
-    spacing = []
-    for axis in xyz:
-        if axis.ndim != 1 or len(axis) < 6 or not np.isfinite(axis).all():
-            raise ValueError("IB axes must be finite one-dimensional arrays with >=6 cells")
-        steps = np.diff(axis)
-        if steps[0] <= 0 or not np.allclose(steps,steps[0],rtol=1e-10,atol=1e-13):
-            raise ValueError("The 3D reference IB requires uniform increasing xyz axes")
-        spacing.append(float(steps[0]))
-    if any(name not in ("x","y","z") for name in periodic_axes):
-        raise ValueError("periodic_axes must contain x,y,z")
-    support = _SUPPORT[distribution_flag]
-    nx, ny, nz = map(len,xyz)
-    width = math.ceil(2*support)+1
-    offsets = np.arange(width,dtype=np.int64)
-    indices, weights = [], []
-    for dim,(axis,h,name) in enumerate(zip(xyz,spacing,("x","y","z"))):
-        coordinate = (pts[:,dim]-axis[0])/h
-        if not np.isfinite(coordinate).all() or np.any(np.abs(coordinate)>np.iinfo(np.int64).max//2):
-            raise ValueError("Boundary coordinates exceed the supported grid-index range")
-        ind = np.ceil(coordinate-support).astype(np.int64)[:,None]+offsets[None,:]
-        phi = distribution_1d(np.abs(ind-coordinate[:,None]),distribution_flag)
-        keep = phi > 1e-15
-        if name in periodic_axes:
-            ind = ind % len(axis)
-        else:
-            outside = keep & ((ind<0)|(ind>=len(axis)))
-            if outside.any():
-                row=int(np.flatnonzero(np.any(outside,axis=1))[0])
-                raise ValueError(f"Boundary point {row} delta support crosses the {name} grid edge; enlarge the domain")
-        indices.append(ind)
-        weights.append(np.where(keep,phi,0.))
+def axis_part(points, axes, areas, distribution_flag=105, periodic_axes=(), local_spacing=None):
+    """Exact host 1-D weights shared with the reference delta builder."""
+    from .ib import delta_axis_weights
+    xyz, spacing, indices, weights = delta_axis_weights(points, axes, areas, distribution_flag,
+                                                         periodic_axes, local_spacing)
+    nx, ny, nz = map(len, xyz)
+    width = weights[0].shape[1]
     bounds = []
     for axis in (2, 1, 0):
         kept = indices[axis][weights[axis] > 0]
         bounds.append((int(kept.min()), int(kept.max())) if kept.size else (0, 0))
     dvol = float(np.prod(spacing))
-    return {"count": len(pts), "width": width, "shape": (nz, ny, nx), "xyz": xyz, "spacing": spacing,
+    return {"count": len(points), "width": width, "shape": (nz, ny, nx), "xyz": xyz, "spacing": spacing,
             "indices": indices, "weights": weights, "bounds": tuple(bounds), "dvol": dvol,
-            "surface_volumes": darea*np.cbrt(dvol), "periodic": bool(periodic_axes)}
+            "surface_volumes": np.asarray(areas, dtype=np.float64)*np.cbrt(dvol), "periodic": bool(periodic_axes)}
 
 
 def prepare_pose_part(inputs, time, geometry=None):
-    """The root's prefetch builder for device poses: prepare_pose's rigid motion (same statements) and axis_part."""
-    from .ib import rotation_matrix
+    """The root's prefetch builder under IB-10: prepare_pose's rigid motion (same statements) and axis_part."""
+    from .ib_geometry_prefetch import pose_geometry
     if not math.isfinite(time):
         raise ValueError("Boundary time must be finite")
     if geometry is None:
-        rotation = rotation_matrix(inputs.omega, time)
-        radius = (inputs.points - inputs.center) @ rotation.T
-        center = inputs.center + inputs.translation * time
-        points = radius + center
-        normals = inputs.normals @ rotation.T
-        velocity = np.cross(inputs.omega, radius) + inputs.translation
+        points, normals, velocity = pose_geometry(inputs, time)
     else:
         points, normals, velocity = geometry
     part = axis_part(points, inputs.axes, inputs.areas, distribution_flag=inputs.distribution_flag,
-                     periodic_axes=inputs.periodic_axes)
+                     periodic_axes=inputs.periodic_axes, local_spacing=inputs.local_spacing)
     return dict(points=points, normals=normals, wall_velocity=velocity, _device_part=part, _pose_time=float(time),
                 _root_prepared=None)
+
+
+def prepare_normal_pose(inputs, time, geometry=None):
+    """Keep the global marker order but prepare only influential rows on a nonroot."""
+    from .ib_geometry_prefetch import _lite_pose, owned_marker_rows, pose_geometry
+    if not math.isfinite(time):
+        raise ValueError("Boundary time must be finite")
+    points, normals, velocity = pose_geometry(inputs, time) if geometry is None else geometry
+    rows = None
+    if inputs.local_normal_slab:
+        start = inputs.owned_z_start
+        rows = owned_marker_rows(points, inputs.axes[2], inputs.distribution_flag, (), inputs.local_spacing,
+                                 start, start + inputs.local_shape[0])
+        if not len(rows):
+            return _lite_pose(inputs, points, normals, velocity)
+    selected = slice(None) if rows is None else rows
+    part = axis_part(points[selected], inputs.axes, inputs.areas[selected], inputs.distribution_flag,
+                     local_spacing=inputs.local_spacing)
+    return dict(points=points, normals=normals, wall_velocity=velocity, _device_part=part,
+                _normal_rows=rows, _root_prepared=None)
 
 
 _SOURCE = r'''
@@ -251,12 +216,12 @@ class DeviceDeltaOperators:
 
     @property
     def gram(self):
-        raise NotImplementedError("device poses are used together with the device Gram preparation only")
+        raise NotImplementedError("IB-10 device poses are used with the IB-9 device Gram only")
 
 
 def assemble(cp, part, *, max_box_bytes=1 << 30):
     """Device operators of one pose from axis_part's output (current CuPy device and stream). None when the pose is
-    outside the device path's scope (the caller then builds the CPU pose)."""
+    outside IB-10's scope (the caller then builds the CPU pose)."""
     import cupyx.scipy.sparse as cs
     if part["periodic"]:
         return None
@@ -306,10 +271,43 @@ def assemble(cp, part, *, max_box_bytes=1 << 30):
 
 
 def finish_device_pose(cp, prepared, inputs):
-    """prepare_pose's dictionary from prepare_pose_part's (root only), the operators assembled on the device. Returns
-    None when the device path does not apply (the caller then builds the CPU pose)."""
+    """Complete a prepared pose on the current device, or request the CPU memory fallback."""
     part = prepared["_device_part"]
-    operators = assemble(cp, part)
+    if "_normal_rows" in prepared:
+        from .ib_stencil_gpu import compact_stencil, coordinates
+        rows = prepared["_normal_rows"]
+        start, stop = inputs.owned_ranges[inputs.rank]
+        compact = compact_stencil(cp, part, (start, stop) if rows is not None else None)
+        if compact is None:
+            return None
+        matrix, ids = compact
+        if rows is not None:
+            from .ib_geometry_prefetch import LiteOperators, _lite_pose
+            import cupyx.scipy.sparse as cs
+            pose = _lite_pose(inputs, prepared["points"], prepared["normals"], prepared["wall_velocity"])
+            if not ids.size:
+                return pose
+            # Restore the global marker order expected by the impulse broadcast.
+            indptr = cp.zeros(len(inputs.areas) + 1, dtype=cp.int32)
+            indptr[cp.asarray(rows + 1)] = cp.diff(matrix.indptr)
+            cp.cumsum(indptr, dtype=cp.int32, out=indptr)
+            local = cs.csr_matrix((matrix.data, matrix.indices, indptr), shape=(len(inputs.areas), ids.size))
+            active = ids.get()
+            owned = active - start * inputs.local_shape[1] * inputs.local_shape[2]
+            constants = pose["operators"]
+            pose.update(operators=LiteOperators(constants.cell_volume, constants.surface_volumes, active),
+                        _local_positions=np.arange(len(active), dtype=np.intp), local_interpolation=local,
+                        _local_transpose=local.T.tocsr(), local_active_indices=owned,
+                        _local_zyx=np.unravel_index(owned, inputs.local_shape))
+            return pose
+        sums = cp.empty(part["count"], cp.float64)
+        _kernels(cp)["pose_row_sums"](((len(sums)+255)//256,), (256,),
+                                      (np.int64(len(sums)), matrix.indptr, matrix.data, sums))
+        error = float(cp.max(cp.abs(sums - 1)).get())
+        operators = DeviceDeltaOperators(matrix, matrix.T.tocsr(), ids.get(), ids, coordinates(cp, ids, part),
+                                         part["dvol"], part["surface_volumes"], part["shape"], error)
+    else:
+        operators = assemble(cp, part)
     if operators is None:
         return None
     if operators.partition_error > 1e-10:
@@ -320,13 +318,21 @@ def finish_device_pose(cp, prepared, inputs):
         first, last = np.searchsorted(operators.active_indices, (start*plane, stop*plane))
         rank_positions.append(np.arange(first, last, dtype=np.intp))
     positions = rank_positions[inputs.rank]
-    if len(positions) != operators.interpolation.shape[1]:
-        return None          # the root must own every support cell (early root projection); otherwise the CPU pose
+    local = operators.interpolation
+    local_t = operators.interpolation_transpose
+    if len(positions) != local.shape[1]:
+        if "_normal_rows" not in prepared:
+            return None
+        first, last = np.searchsorted(operators.active_indices,
+            np.asarray(inputs.owned_ranges[inputs.rank], dtype=np.int64) * plane)
+        # Slice contiguous active rows of the transpose, including an empty root slab.
+        local_t = local_t[int(first):int(last)]
+        local = local_t.T.tocsr()
     active = operators.active_indices[positions] - inputs.owned_z_start*plane
     return dict(points=prepared["points"], normals=prepared["normals"], wall_velocity=prepared["wall_velocity"],
                 operators=operators, interpolation=operators.interpolation, spreading=None,
                 _rank_positions=rank_positions, _local_positions=positions,
-                local_interpolation=operators.interpolation, _local_transpose=operators.interpolation_transpose,
+                local_interpolation=local, _local_transpose=local_t,
                 local_active_indices=active, _local_zyx=np.unravel_index(active, inputs.local_shape),
                 _root_prepared=None)
 

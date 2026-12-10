@@ -170,3 +170,24 @@ def test_strain_layout_on_stretched_slabs(rank):
     g = ref[3]
     s_ref = torch.stack([g[i, j] + g[j, i] for i, j in P.STRAIN_PAIRS])
     assert_bitwise(f'strain-stretched-r{rank}', ref[:3] + (s_ref,) + ref[4:], out)
+
+
+@pytest.mark.parametrize('lean', (False, True))
+def test_division_guard_is_bitwise_on_valid_states(lean, monkeypatch):
+    """PCC_PREPARE_DIV_GUARD=1: u, v, w of kernel A without the slow path for +-0 momentum, same bits."""
+    c = T.config(nx=40, ny=36, nz=33)
+    mask = T.PMLCoefficients.build(c, T.BACKEND).viscosity_mask
+    q = zeros_state(c, 31)
+    q[1:4, 5:9] = 0.0                                  # planes of an axial-free-stream-like state
+    q[2, 12] = -0.0
+    q[3, :, 3] = -0.0
+    monkeypatch.setenv('PCC_CUTE_PREPARE', 'split')
+    monkeypatch.delenv('PCC_PREPARE_DIV_GUARD', raising=False)
+    plain = P.prepare_streamed_energy_fields_cute(q, c, mask, strain=True, lean=lean)
+    monkeypatch.setenv('PCC_PREPARE_DIV_GUARD', '1')
+    guarded = P.prepare_streamed_energy_fields_cute(q, c, mask, strain=True, lean=lean)
+    for name, a, b in zip(NAMES, plain, guarded):
+        if a is None or b is None:
+            assert a is None and b is None, name
+            continue
+        assert torch.equal(a.contiguous().view(torch.int64), b.contiguous().view(torch.int64)), name

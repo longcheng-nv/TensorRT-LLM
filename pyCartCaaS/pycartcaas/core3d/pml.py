@@ -6,9 +6,9 @@ For each Cartesian direction j, with conservative auxiliary a_j,
     Q_t = sum_j (L_j(Q)-S_j),     a_j,t = L_j(Q)-S_j.
 
 L_j is minus the directional flux divergence. Only a_j where sigma_j>0
-participates; its complement is kept exactly zero. Auxiliaries have no spatial
-derivatives and need no MPI halo. beta is nonzero only along an axis-aligned
-uniform subsonic mean flow. Axis permutation covers x, y and z inflow.
+participates; its complement is kept exactly zero. For a channel with a
+tangential mean velocity the normal auxiliary is also transported along the
+face (Parrish & Hu, 2009, eq. 26). The inlet can carry a prescribed Euler wave.
 
 The thesis selects its Euler-form layer for N-S calculations (section 3.2.1),
 as does the original 2D implementation: mu and thermal conductivity vanish in
@@ -41,10 +41,34 @@ def reference_vector(config):
         1/(config.gamma*(config.gamma-1))+.5*sum(v*v for v in config.velocity)])
 
 
+def side_axis(config):
+    if len(config.periodic_axes) == 2:
+        return next(j for j, name in enumerate("xyz") if name not in config.periodic_axes)
+    return None
+
+
+def transported_axes(config):
+    normal = side_axis(config)
+    if normal is None:
+        return ()
+    return tuple(j for j, u in enumerate(config.velocity) if j != normal and abs(u) > 1.e-14)
+
+
+def mean_flow_coefficients(config):
+    if not pml_enabled(config):
+        return (0., 0., 0.)
+    u = tuple(float(v) for v in config.velocity)
+    axis = side_axis(config)
+    if transported_axes(config):
+        return tuple(u[j] / (1 - u[j]**2) if j == axis else 0. for j in range(3))
+    speed2 = sum(v*v for v in u)
+    return tuple(v / (1 - speed2) for v in u)
+
+
 def pml_metadata(config):
-    speed2=sum(v*v for v in config.velocity)
-    beta=[v/(1-speed2) for v in config.velocity] if pml_enabled(config) else [0.,0.,0.]
-    return {"model_id":MODEL_ID,"enabled":pml_enabled(config),
+    beta=list(mean_flow_coefficients(config))
+    oblique=bool(transported_axes(config)) and pml_enabled(config)
+    return {"model_id":"parrish-hu-2009-euler-side-v1" if oblique else MODEL_ID,"enabled":pml_enabled(config),
         "boundary_condition":config.boundary_condition,"formulation":config.pml_formulation,
         "cells":config.absorbing_cells,"sigma_max":config.pml_sigma_max,
         "exponent":config.pml_exponent,"beta_xyz":beta,
@@ -54,7 +78,8 @@ def pml_metadata(config):
         "physical_viscous_scheme":config.viscous_scheme,
         "auxiliary_layout":"direction,conservative,z,y,x; 3*5 FP64 fields",
         "auxiliary_outside_directional_layer":"identically zero",
-        "terminal_boundary":"outer three cells included in configured layer width; fixed uniform reference",
+        "terminal_boundary":("outer three cells included in configured layer width; prescribed incoming state or uniform mean"
+                             if oblique else "outer three cells included in configured layer width; fixed uniform reference"),
         "terminal_rim_cells":3,"active_layer_cells_per_face":max(0,config.absorbing_cells-3),
         "matching":"nonlinear PML; finite discretization and terminal reflections require measurement"}
 
@@ -67,9 +92,13 @@ class PMLCoefficients:
     beta: tuple
     source_rate: float
     metadata: dict
+    global_config: object
+    z_start: int
+    incident: object = None
+    auxiliary_z_halo: object = None
 
     @classmethod
-    def build(cls, config, backend, *, z_start=0, z_stop=None):
+    def build(cls, config, backend, *, z_start=0, z_stop=None, bounds_xyz=None):
         """Build from GLOBAL physical configuration, including for padded slabs.
 
         Global z indices may extend into ghost planes. Never pass the locally
@@ -79,11 +108,13 @@ class PMLCoefficients:
         b=config.absorbing_cells
         sigma=[]; enabled=pml_enabled(config)
         if z_stop is None:z_stop=config.nz
+        bounds = bounds_xyz or ((0,config.nx),(0,config.ny),(z_start,z_stop))
+        z_start = bounds[2][0]
         maxima=[]
         from .mesh import mesh_axes
         stretched=mesh_axes(config)
         for j,(n,name) in enumerate(zip((config.nx,config.ny,config.nz),("x","y","z"))):
-            index=np.arange(z_start,z_stop) if j==2 else np.arange(n)
+            index=np.arange(*bounds[j])
             if enabled and name not in config.periodic_axes:
                 if b<4 or 2*b>=n:
                     raise ValueError("A PML needs >=4 cells including its three-cell terminal rim and a nonempty physical interior")
@@ -100,12 +131,11 @@ class PMLCoefficients:
             maxima.append(float(profile.max(initial=0.)))
         # Physical viscosity exists exactly where all directional sigma vanish.
         mask=(sigma[0]==0)&(sigma[1]==0)&(sigma[2]==0)
-        speed2=sum(v*v for v in config.velocity)
-        beta=tuple(v/(1-speed2) for v in config.velocity) if enabled else (0.,0.,0.)
+        beta=mean_flow_coefficients(config)
         # Conservative explicit source-rate allowance for the coupled Q/a system.
         rate=2*sum(s*(1+abs(be)*(1+abs(u))) for s,be,u in zip(maxima,beta,config.velocity))
         return cls(tuple(sigma),mask,backend.asarray(reference_vector(config)).reshape(5,1,1,1),
-                   beta,float(rate),pml_metadata(config))
+                   beta,float(rate),pml_metadata(config),config,z_start)
 
 
 def _stack(values, like):
@@ -179,6 +209,11 @@ def _require_streamed(config,out,stage):
 
 
 def pml_rhs(q,aux,config,coefficients,*,owned_slice=None,out=None,stage=None):
+    from .pml_side import side_rhs
+    return side_rhs(_base_pml_rhs,q,aux,config,coefficients,owned_slice,out,stage)
+
+
+def _base_pml_rhs(q,aux,config,coefficients,*,owned_slice=None,out=None,stage=None):
     if config.ns_flag and config.viscous_scheme=="energy_stable":
         return energy_pml_rhs(q,aux,config,coefficients,owned_slice=owned_slice,out=out,stage=stage)
     _require_streamed(config,out,stage)
@@ -186,11 +221,53 @@ def pml_rhs(q,aux,config,coefficients,*,owned_slice=None,out=None,stage=None):
     return finish_pml_rhs(fields[0],q,aux,*fields[1:],config,coefficients,owned_slice)
 
 
-def make_compiled_pml_rhs(config,coefficients,*,owned_slice=None):
+def make_compiled_pml_rhs(config,coefficients,*,owned_slice=None,owned_xy=None):
+    from .pml_side import side_rhs
+    base = _compiled_base_rhs(config, coefficients, owned_slice=owned_slice,
+                              owned_xy=None if transported_axes(config) else owned_xy)
+    fused = getattr(base, 'supports_fused_stage', False)
+    def run(q, aux, config, coefficients, *, owned_slice, out, stage):
+        return base(q, aux, out=out, stage=stage) if fused else base(q, aux)
+    def evaluate(q, aux, *, out=None, stage=None, rk_output=None, owned_aux=None, input_source=None, _cartesian_graph=None, _private_rhs_partial=False):
+        private = {"_private_rhs_partial": True} if _private_rhs_partial else {}
+        if _cartesian_graph is not None:
+            if input_source is not None:
+                from .reference_strided_input import rebindable
+                if owned_aux is None or not rebindable(input_source,q):
+                    raise ValueError('A strided graph source requires a private Cartesian lease')
+            if not evaluate.owned_pml_available() or rk_output is None:
+                raise ValueError('A private RHS graph requires a native owned Cartesian RK tile')
+            return base(q,aux,out=out,stage=stage,rk_output=rk_output,owned_aux=owned_aux,
+                        _cartesian_graph=_cartesian_graph,input_source=input_source)
+        if input_source is not None:
+            if stage is None or not evaluate.supports_conservative_rk or coefficients.incident is not None:
+                raise ValueError('Fused input packing requires a native axial stage without incident forcing')
+            return base(q, aux, out=out, stage=stage, rk_output=rk_output, owned_aux=owned_aux,
+                        input_source=input_source, **private)
+        if owned_aux is not None:
+            if not evaluate.owned_pml_available():
+                raise ValueError('Strided rank PML requires an axial owned CuTe stage without incident forcing')
+            return base(q, aux, out=out, stage=stage, rk_output=rk_output, owned_aux=owned_aux, **private)
+        if rk_output is not None:
+            if not evaluate.supports_conservative_rk or coefficients.incident is not None:
+                raise ValueError('Conservative RK fusion requires the axial CuTe operator without incident forcing')
+            return base(q, aux, out=out, stage=stage, rk_output=rk_output, **private)
+        return side_rhs(run, q, aux, config, coefficients, owned_slice, out, stage)
+    evaluate.supports_fused_stage = fused
+    evaluate.supports_conservative_rk = (getattr(base, 'supports_conservative_rk', False)
+                                         and not transported_axes(coefficients.global_config))
+    evaluate.owned_pml_available = lambda: (evaluate.supports_conservative_rk and owned_xy is not None
+                                            and coefficients.incident is None)
+    evaluate.input_pack_available = lambda: (evaluate.supports_conservative_rk and coefficients.incident is None
+                                              and getattr(base, 'input_pack_available', lambda: False)())
+    return evaluate
+
+
+def _compiled_base_rhs(config,coefficients,*,owned_slice=None,owned_xy=None):
     """Float64 Torch path with materialization boundaries and no silent fallback."""
     import torch
     if config.ns_flag and config.viscous_scheme=="energy_stable":
-        return make_compiled_energy_pml_rhs(config,coefficients,owned_slice=owned_slice)
+        return make_compiled_energy_pml_rhs(config,coefficients,owned_slice=owned_slice,owned_xy=owned_xy)
     prepare=torch.compile(lambda q:prepare_pml_fields(q,config,coefficients),fullgraph=True)
     finish=torch.compile(lambda f,q,a,u,t,mu,k,kappa:finish_pml_rhs(
         f,q,a,u,t,mu,k,kappa,config,coefficients,owned_slice),fullgraph=True)
@@ -286,11 +363,11 @@ def energy_pml_rhs(q,aux,config,coefficients,*,owned_slice=None,out=None,stage=N
     return result,_stack(daux,q)
 
 
-def make_compiled_energy_pml_rhs(config,coefficients,*,owned_slice=None):
+def make_compiled_energy_pml_rhs(config,coefficients,*,owned_slice=None,owned_xy=None):
     """Materialize high differences before adjoints; never expand nested rolls."""
     if getattr(config,'streamed_energy_rhs',False):
         from .energy_streaming import make_compiled_streamed_energy_rhs
-        return make_compiled_streamed_energy_rhs(config,coefficients=coefficients,owned_slice=owned_slice)
+        return make_compiled_streamed_energy_rhs(config,coefficients=coefficients,owned_slice=owned_slice,owned_xy=owned_xy)
     import torch
     from .energy_viscosity import prepare_energy_fields,prepare_energy_hyper,energy_direction
     prepare=torch.compile(lambda q:prepare_energy_fields(q,config,coefficients.viscosity_mask),fullgraph=True)

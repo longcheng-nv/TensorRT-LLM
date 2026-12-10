@@ -15,6 +15,7 @@ import numpy as np
 
 from .config import CaseConfig3D
 from .harness import _provenance, _validate_setup, write_json
+from .nvtx import ENABLED as nvtx_enabled, profile_window
 
 
 def _config(values, device):
@@ -54,6 +55,11 @@ def _ib_execution_options(spec):
     if type(workers) is not int or not 1 <= workers <= 2:
         raise ValueError('ib_geometry_prefetch_workers must be 1 or 2')
     options = {'geometry_prefetch': prefetch}
+    if 'ib_max_compact_exchange_bytes' in spec:
+        compact_limit = spec['ib_max_compact_exchange_bytes']
+        if type(compact_limit) is not int or compact_limit < 1:
+            raise ValueError('ib_max_compact_exchange_bytes must be a positive integer')
+        options['max_compact_exchange_bytes'] = compact_limit
     if workers != 1:
         options['geometry_prefetch_workers'] = workers
     gpu_projection = spec.get('ib_gpu_projection', False)
@@ -76,7 +82,11 @@ def _ib_root(spec, solver, mesh, world):
         omega = np.asarray(spec.get('omega', (0., 0., 0.)), float)
         center = np.asarray(spec.get('rotation_center') or mesh.metadata.get('center', [0., 0., 0.]), float)
         vertices = np.asarray(mesh.vertices, float)
-        if np.allclose(omega[:2], 0.):
+        from .bodies import mesh_bodies, swept_bounds
+        if mesh_bodies(mesh):
+            lo, hi = swept_bounds(mesh)
+            zmin, zmax = float(lo[2]), float(hi[2])
+        elif np.allclose(omega[:2], 0.):
             zmin, zmax = float(vertices[:, 2].min()), float(vertices[:, 2].max())
         else:
             radius = float(np.linalg.norm(vertices - center, axis=1).max())
@@ -93,6 +103,27 @@ def _ib_root(spec, solver, mesh, world):
     return value
 
 
+def _grouped_ib(spec, solver, mesh, world, ib_axes, ib_options, spacing):
+    """``ib_root: per_body`` - one DistributedImmersedBoundary3D per root rank (see distributed_ib_groups)."""
+    import torch.distributed as dist
+    from .bodies import has_bodies, motion_list, submesh
+    from .distributed_ib import DistributedImmersedBoundary3D
+    from .distributed_ib_groups import GroupedImmersedBoundary3D, per_body_groups
+    if not has_bodies(spec):
+        raise ValueError('ib_root per_body requires a case with bodies')
+    layouts = [None] * world
+    dist.all_gather_object(layouts, (int(solver.layout.z_start), int(solver.layout.z_stop)))
+    roots, groups = per_body_groups(mesh, layouts, solver.global_axes[2], spacing,
+                                    ib_options['distribution_flag'], ib_options['periodic_axes'], axes=ib_axes)
+    members = []
+    for root, indices in zip(roots, groups):
+        part = submesh(mesh, indices)
+        members.append(DistributedImmersedBoundary3D(part, ib_axes, owned_z_start=solver.layout.z_start,
+                                                     owned_z_stop=solver.layout.z_stop, root=root,
+                                                     bodies=motion_list(part), **ib_options))
+    return GroupedImmersedBoundary3D(members, groups)
+
+
 def _z_bounds(spec, cfg, world):
     """Optional explicit z decomposition ``z_slab_planes`` (one plane count per rank).
 
@@ -103,7 +134,11 @@ def _z_bounds(spec, cfg, world):
     if planes is None:
         return None
     if (not isinstance(planes, (list, tuple)) or len(planes) != world
-            or any(isinstance(p, bool) or not isinstance(p, int) or p < 1 for p in planes) or sum(planes) != cfg.nz):
+            or any(isinstance(p, bool) or not isinstance(p, int) or p < 1 for p in planes)):
+        raise ValueError('z_slab_planes must list one positive plane count per rank summing to nz')
+    from .mesh import refined_slab_counts
+    planes=refined_slab_counts(cfg,planes)
+    if sum(planes)!=cfg.nz:
         raise ValueError('z_slab_planes must list one positive plane count per rank summing to nz')
     return tuple(int(b) for b in np.concatenate(([0], np.cumsum(planes))))
 
@@ -321,19 +356,27 @@ def execute(args):
         if args.frame_interval is None:args.frame_interval=float(spec.get('animation_interval',.1))
         if args.frame_size is None:args.frame_size=int(spec.get('visualization_max_axis',192))
         long_capture=spec.get('capture_mode','slices')=='long3d'
-        if np.linalg.norm(spec.get('translation_velocity',[0.,0.,0.])):
+        if np.linalg.norm(spec.get('translation_velocity',[0.,0.,0.])) or any(
+                np.linalg.norm(body.get('translation_velocity',[0.,0.,0.])) for body in spec.get('bodies') or ()):
             raise ValueError('This case harness supports stationary or rotating geometry; translating geometry needs an explicit swept-domain setup')
-        if isinstance(spec['geometry'],str):
-            geom_path=Path(spec['geometry'])
-            spec['geometry']=str((Path(args.config).resolve().parent/geom_path).resolve()) if not geom_path.is_absolute() else str(geom_path)
+        from .bodies import (resolve_case_paths, build_case_mesh, has_bodies, ib_motion_kwargs, mesh_bodies,
+                             signature as bodies_signature, write_bodies_json, body_load_header, body_load_row, rotor_rows)
+        multi_body=has_bodies(spec)
+        resolve_case_paths(spec,args.config)
         if args.end_time is not None:spec['end_time']=args.end_time
         if args.compile_rhs:spec['config']['compile_rhs']=True
         if not math.isfinite(float(spec['end_time'])) or float(spec['end_time'])<=0:
             raise ValueError('end_time must be finite and positive')
         spec['config']['backend']='torch';spec['config']['device']='cuda:0'
         cfg=_config(spec['config'],f'cuda:{local}')
-        # Record explicit boundary semantics, including for dictionaries without
-        # a boundary name (read as sponge by from_dict). Rank device is portable.
+        mesh=build_case_mesh(spec)
+        if cfg.wall_refinement is not None:
+            from .mesh import case_wall_config
+            cfg=case_wall_config(cfg,mesh,spec)
+            if spec.get("z_slab_planes") is not None:
+                spec["z_slab_planes"]=np.diff(_z_bounds(spec,cfg,world)).tolist()
+        # Record explicit boundary semantics, including for old dictionaries
+        # interpreted as legacy sponge by from_dict. Rank device is portable.
         spec['config']={**asdict(cfg),'device':'cuda:0'}
         hardware_local={'rank':rank,'index':local,'name':torch.cuda.get_device_name(local),
                         'free_bytes':torch.cuda.mem_get_info(local)[0],'total_bytes':torch.cuda.mem_get_info(local)[1]}
@@ -353,8 +396,8 @@ def execute(args):
             write_json(out/'case.json',spec);write_json(out/'resource_plan.json',plan)
             provenance=_provenance(spec)
             write_json(out/'provenance.json',provenance)
-            # Preserve the actual numerical source, not only hashes, so a long
-            # run stays reproducible after later source changes.
+            # Preserve the actual numerical source, not only hashes, for long
+            # experiments that may outlive subsequent development turns.
             import shutil
             package=Path(__file__).resolve().parents[1]
             for relative in provenance['source_sha256']:
@@ -363,7 +406,6 @@ def execute(args):
                 shutil.copy2(package/relative,destination)
         if plan.get('launch_allowed') is False or plan.get('eligible_to_launch') is False:
             raise MemoryError('Memory preflight refused this decomposition; see resource_plan.json')
-        mesh=load_geometry(spec['geometry'],spec['surface_edge']) if isinstance(spec['geometry'],str) else generate_surface(spec['geometry'],spec['surface_edge'])
         setup=_validate_setup(cfg,mesh,spec)
         solver=DistributedSolver3D.initialize(cfg,z_bounds=_z_bounds(spec,cfg,world))
         from .pml import pml_metadata
@@ -371,30 +413,60 @@ def execute(args):
                   'omega':spec.get('omega',[0.,0.,0.]),'rotation_center':spec.get('rotation_center',mesh.metadata.get('center',[0.,0.,0.])),
                   'density_mode':spec.get('ib_density_mode','exact'),'distribution_flag':spec.get('ib_distribution_flag',3),
                   'filter_reference_dt':spec.get('filter_reference_dt'),'pml':pml_metadata(cfg)}
+        if multi_body:
+            # Every body's vertex range and rigid motion are part of the restart signature.
+            boundary['bodies']=bodies_signature(mesh)
+            if 'sampled_exterior_sha256' in mesh.metadata:
+                boundary['sampled_exterior_sha256']=mesh.metadata['sampled_exterior_sha256']
+        wall_spec = spec.get('ib_wall_model')
+        wall_model = None
+        if wall_spec is not None:
+            from .wall_model import EquilibriumWallModel
+            if not isinstance(wall_spec, dict) or wall_spec.get('law') != 'spalding' or cfg.ns_flag != 1:
+                raise ValueError('ib_wall_model requires a viscous case and law=spalding')
+            if 'height' not in wall_spec or set(wall_spec) - {'law','height','stress_offset','kappa','b'}:
+                raise ValueError('Specify wall-model height and optional stress_offset, kappa and b')
+            if spec.get('ib_dc_overlap', False):
+                raise ValueError('Distributed wall stress requires sequential filtering')
+            wall_model = EquilibriumWallModel(cfg, **{k:v for k,v in wall_spec.items() if k != 'law'})
+            boundary['ib_wall_model'] = dict(law='spalding', height=wall_model.height,
+                stress_offset=wall_model.stress_offset, kappa=wall_model.kappa, b=wall_model.b)
         solver.boundary_signature=boundary
         use_ib=not args.benchmark or args.benchmark_with_ib
         if use_ib:
-            from .mesh import ib_reference_axes
+            from .mesh import ib_reference_axes, wall_ib_spacing
             ib_axes=ib_reference_axes(cfg,solver.global_axes,mesh.vertices,omega=spec.get('omega',(0.,0.,0.)),
                 rotation_center=spec.get('rotation_center') or mesh.metadata.get('center',[0.,0.,0.]),
                 translation_velocity=spec.get('translation_velocity',(0.,0.,0.)),
-                distribution_flag=int(spec.get('ib_distribution_flag',3)))
-            ib_root=_ib_root(spec,solver,mesh,world)
-            solver.ib=DistributedImmersedBoundary3D(mesh,ib_axes,
-                owned_z_start=solver.layout.z_start,owned_z_stop=solver.layout.z_stop,root=ib_root,
-                ns_flag=cfg.ns_flag,omega=spec.get('omega',(0.,0.,0.)),rotation_center=spec.get('rotation_center'),
-                translation_velocity=spec.get('translation_velocity',(0.,0.,0.)),
-                distribution_flag=int(spec.get('ib_distribution_flag',3)),
+                distribution_flag=int(spec.get('ib_distribution_flag',3)),bodies=mesh_bodies(mesh))
+            ib_options=dict(ns_flag=cfg.ns_flag if wall_model is None else 0,local_spacing=wall_ib_spacing(cfg),distribution_flag=int(spec.get('ib_distribution_flag',3)),
                 density_mode=spec.get('ib_density_mode','exact'),linear_solver=spec.get('ib_linear_solver','direct'),
-                **ib_execution_options,
-                **root_gpu_options,
+                **ib_execution_options,**root_gpu_options,
                 tolerance=float(spec.get('ib_tolerance',1e-9)),periodic_axes=cfg.periodic_axes)
+            if spec.get('ib_root')=='per_body':
+                # One IB group per root rank (bodies whose swept support bands lie on different ranks):
+                # block-diagonal influence system, the roots solve concurrently.
+                support_spacing=wall_ib_spacing(cfg) or cfg.spacing
+                solver.ib=_grouped_ib(spec,solver,mesh,world,ib_axes,ib_options,support_spacing)
+            else:
+                ib_root=_ib_root(spec,solver,mesh,world)
+                solver.ib=DistributedImmersedBoundary3D(mesh,ib_axes,
+                    owned_z_start=solver.layout.z_start,owned_z_stop=solver.layout.z_stop,root=ib_root,
+                    **ib_motion_kwargs(spec,mesh),**ib_options)
+            if wall_model is not None:
+                from .distributed_wall import DistributedWallModelBoundary
+                solver.ib = DistributedWallModelBoundary(solver.ib, wall_model)
             overlap=spec.get('ib_dc_overlap',False)
             if type(overlap) is not bool:raise ValueError('ib_dc_overlap must be a boolean')
             if overlap and getattr(cfg,'dc_filter_backend','torch')!='cute_dsl':
                 raise ValueError('ib_dc_overlap requires dc_filter_backend=cute_dsl')
             # Execution order only (DistributedSolver3D._project): identical state.
             solver.ib_dc_overlap=overlap
+        if not getattr(args,'no_rank_timing',False):
+            # Per-rank fluid / halo / IB section times on the GPU timeline (CUDA events, no extra
+            # synchronisation); see section_timing.
+            from .section_timing import SectionTimer
+            solver.section_timer=SectionTimer(solver.state.q.device)
         if args.restart:
             location=Path(args.restart)
             manifest_path=location/'manifest.json' if location.is_dir() else location
@@ -405,7 +477,7 @@ def execute(args):
                 old_manifest=json.loads(manifest_path.read_text())
                 if not source_case_path.is_file():raise ValueError('Harness restart needs the original case.json beside the checkpoint directory')
                 source_case=json.loads(source_case_path.read_text())
-                saved_cfg=CaseConfig3D.from_dict(old_manifest['config'])
+                saved_cfg=CaseConfig3D.from_dict(old_manifest['config'],legacy=True)
                 if saved_cfg.boundary_condition!=cfg.boundary_condition:
                     raise ValueError('Restart cannot reinterpret the saved sponge/PML boundary model')
                 if source_case.get('filter_reference_dt')!=spec.get('filter_reference_dt'):
@@ -431,8 +503,8 @@ def execute(args):
             migrated=old_signature is not None and 'filter_reference_dt' not in old_signature
             pml_migrated=old_signature is not None and 'pml' not in old_signature
             if migrated or pml_migrated:
-                # A manifest signature without these keys is compared without them;
-                # the saved companion case was checked against its provenance above.
+                # Older manifests did not bind this numerical rate. The saved
+                # companion case provides an explicit migration check above.
                 excluded=({'filter_reference_dt'} if migrated else set())|({'pml'} if pml_migrated else set())
                 solver.boundary_signature={k:v for k,v in boundary.items() if k not in excluded}
             initialization=load_checkpoint(solver,args.restart)
@@ -447,6 +519,8 @@ def execute(args):
             initialize_owned_flow(solver,spec,mesh)
             setup['initial_projection']=solver.project_initial_boundary()
             for key in ('force','force_on_body','torque','torque_on_body'):solver.last_ib[key]=[0.,0.,0.]
+            for key in ('body_force','body_torque'):
+                if key in solver.last_ib:solver.last_ib[key]=[[0.,0.,0.] for _ in solver.last_ib[key]]
             initialization={'type':spec.get('initial_condition','uniform'),'seed_relative_amplitude':spec.get('seed_relative_amplitude',.002) if spec.get('seed_wake') else 0.,
                             'no_sustained_forcing':True,'time':solver.state.time,'iteration':solver.state.iteration,
                             'diagnostics':getattr(solver,'initialization_diagnostics',{})}
@@ -462,11 +536,16 @@ def execute(args):
                         'trim_cuda_cache_for_output':trim_output_cache,
                         'ib':('root GPU exact influence solve' if spec.get('ib_linear_solver')=='root_gpu' else 'root compact-support sparse solve') if use_ib else 'disabled for fluid-only benchmark',
                         'ib_root':getattr(solver.ib,'root',None)})
-            save_mesh(mesh,out/'surface.obj');save_mesh(mesh,out/'surface.stl');plot_mesh(mesh,out/'surface.png')
+            save_mesh(mesh,out/'surface.obj');save_mesh(mesh,out/'surface.stl')
+            if not (args.no_render and 'sampled_exterior_sha256' in mesh.metadata):
+                plot_mesh(mesh,out/'surface.png')
             write_json(out/'mesh_quality.json',mesh.quality_report())
+            if multi_body:write_bodies_json(out/'bodies.json',mesh)
         dist.barrier()
         points=np.asarray(spec['probe_points'],float)
         rows=[];pressures=[];frame=0;dt_previous=0.
+        body_names=[entry['name'] for entry in mesh_bodies(mesh)] if multi_body else []
+        body_rows=[]
         acoustic_clock = (AcousticCaptureClock(solver.state.time, acoustic_settings['frame_interval'])
                           if acoustic_settings is not None and not args.benchmark else None)
         if acoustic_clock is not None:
@@ -489,6 +568,10 @@ def execute(args):
                 temporary=out/'history.csv.tmp'
                 np.savetxt(temporary,hist,delimiter=',',comments='',header='step,time,dt,fx_body,fy_body,fz_body,tx_body,ty_body,tz_body,wall_error_max,linear_relative_residual,rho_min,p_min')
                 temporary.replace(out/'history.csv')
+                if multi_body:
+                    temporary=out/'body_loads.csv.tmp'
+                    np.savetxt(temporary,np.asarray(body_rows),delimiter=',',comments='',header=body_load_header(body_names))
+                    temporary.replace(out/'body_loads.csv')
                 temporary=out/'probes.npz.tmp'
                 with temporary.open('wb') as stream:
                     np.savez_compressed(stream,time=hist[:,1],pressure=pressure,points=points,pressure_inf=1/cfg.gamma)
@@ -509,6 +592,7 @@ def execute(args):
                              *ib.get('force',[0.,0.,0.]),*ib.get('torque',[0.,0.,0.]),
                              ib.get('wall_error_max',0.),ib.get('linear_relative_residual',0.),
                              diagnostic['density_min'],diagnostic['pressure_min']])
+                if multi_body:body_rows.append(body_load_row(solver.state.iteration,solver.state.time,ib,len(body_names)))
                 pressures.append(pressure)
             return diagnostic
         last=sample()
@@ -538,16 +622,43 @@ def execute(args):
         startup_allocated=torch.cuda.max_memory_allocated()
         startup_reserved=torch.cuda.max_memory_reserved()
         torch.cuda.reset_peak_memory_stats()
+        if getattr(solver,'section_timer',None) is not None:solver.section_timer.reset()
         timing_start=time.perf_counter();timed_start_iteration=solver.state.iteration
         maximum_steps=args.steps if args.steps is not None else (20 if args.benchmark else None)
+        checkpoint_deadline = getattr(args, 'checkpoint_at_unix_time', None)
+        stop_flag = None
+        if checkpoint_deadline is not None:
+            if args.benchmark or not math.isfinite(checkpoint_deadline) or checkpoint_deadline <= 0:
+                raise ValueError('A checkpoint deadline requires a positive Unix timestamp and a production run')
+            stop_flag = torch.zeros((), device=solver.state.q.device, dtype=torch.int32)
+        stopped_for_checkpoint = False
         sample_every=int(spec.get('sample_every',10))
         if sample_every<1:raise ValueError('sample_every must be positive')
+        progress_every=spec.get('progress_every',100)
+        if type(progress_every) is not int or progress_every<1:
+            raise ValueError('progress_every must be a positive step count')
+        # PCC_PROFILE_STEPS=a:b: an nsys --capture-range=cudaProfilerApi capture of timed steps a <= step < b.
+        profile_steps=profile_window();profiling=False
         while True:
             completed=solver.state.iteration-timed_start_iteration
+            if profile_steps is not None and completed==profile_steps[int(profiling)]:
+                torch.cuda.synchronize()
+                (torch.cuda.cudart().cudaProfilerStop if profiling else torch.cuda.cudart().cudaProfilerStart)()
+                profiling=not profiling
+                if not profiling:profile_steps=None
             if args.benchmark:
                 if completed>=maximum_steps:break
             else:
                 if solver.state.time>=float(spec['end_time'])-1e-12 or (maximum_steps is not None and completed>=maximum_steps):break
+                if stop_flag is not None:
+                    if rank == 0:
+                        stop_flag.fill_(int(time.time() >= checkpoint_deadline))
+                    dist.broadcast(stop_flag, src=0)
+                    if stop_flag.item():
+                        if completed == 0:
+                            raise RuntimeError('Allocation checkpoint deadline passed before advancing the simulation')
+                        stopped_for_checkpoint = True
+                        break
             advance()
             if solver.state.iteration%sample_every==0:last=sample()
             if not args.benchmark and args.frame_interval>0 and solver.state.time+1e-12>=next_frame:
@@ -560,21 +671,26 @@ def execute(args):
                 save_history()
                 _bounded_output_call(torch,trim_output_cache,save_checkpoint,solver,out/'checkpoint')
                 while next_checkpoint<=solver.state.time+1e-12:next_checkpoint+=checkpoint_interval
-            if not args.benchmark and completed%100==0:
+            if not args.benchmark and completed%progress_every==0:
                 save_history()
                 def write_progress():
                     print(f'{spec["case"]}: {world}GPU step={solver.state.iteration} t={solver.state.time:.6g}/{spec["end_time"]}',flush=True)
                     write_json(out/'progress.json',{'time':solver.state.time,'iteration':solver.state.iteration,'world_size':world,'elapsed_seconds':time.perf_counter()-started,
+                        'timed_steps':solver.state.iteration-timed_start_iteration,
+                        'timed_elapsed_seconds':time.perf_counter()-timing_start,
                         'diagnostics':last,'completed_frames':frame,
                         'completed_acoustic_frames':acoustic_clock.frames if acoustic_clock is not None else 0})
                 root_io(write_progress,'progress write')
         torch.cuda.synchronize();duration=time.perf_counter()-timing_start
+        if profiling:torch.cuda.cudart().cudaProfilerStop()
         duration_tensor=torch.tensor(duration,device=solver.state.q.device,dtype=torch.float64)
         dist.all_reduce(duration_tensor,op=dist.ReduceOp.MAX);duration=float(duration_tensor)
         # Exactly one collective call on every rank, even when the final
         # timestamp was sampled by the regular cadence; drop its duplicate.
         last=sample()
-        if rank==0 and len(rows)>1 and rows[-1][1]==rows[-2][1]:rows.pop();pressures.pop()
+        if rank==0 and len(rows)>1 and rows[-1][1]==rows[-2][1]:
+            rows.pop();pressures.pop()
+            if multi_body:body_rows.pop()
         if not args.benchmark and args.frame_interval>0:
             # Last-time snapshots are recorded even when the cadence does not
             # land on the exact requested stop time; remove a duplicate below.
@@ -598,6 +714,11 @@ def execute(args):
                       'free_after_compute_bytes':torch.cuda.mem_get_info()[0],
                       'includes_final_checkpoint_IO':not args.benchmark}
         memory=[None]*world;dist.all_gather_object(memory,memory_local)
+        section_local=None
+        if getattr(solver,'section_timer',None) is not None:
+            section_local=dict(solver.section_timer.summary(),rank=rank,planes=int(solver.layout.z_stop-solver.layout.z_start),
+                               z_start=int(solver.layout.z_start),z_stop=int(solver.layout.z_stop))
+        sections=[None]*world;dist.all_gather_object(sections,section_local)
         dist.barrier()
         # All collective work is complete. Other workers can release their GPU
         # state while rank0 renders actual frames on the CPU.
@@ -605,6 +726,8 @@ def execute(args):
         if rank==0:
             hist=np.asarray(rows);pressure=np.asarray(pressures)
             np.savetxt(out/'history.csv',hist,delimiter=',',comments='',header='step,time,dt,fx_body,fy_body,fz_body,tx_body,ty_body,tz_body,wall_error_max,linear_relative_residual,rho_min,p_min')
+            if multi_body:
+                np.savetxt(out/'body_loads.csv',np.asarray(body_rows),delimiter=',',comments='',header=body_load_header(body_names))
             np.savez_compressed(out/'probes.npz',time=hist[:,1],pressure=pressure,points=points,pressure_inf=1/cfg.gamma)
             np.savez_compressed(out/'flow.npz',x=solver.global_axes[0],y=solver.global_axes[1],z=solver.global_axes[2],time=solver.state.time,
                                 volume_storage='checkpoint/manifest.json',layout='distributed_owned_chunks')
@@ -635,13 +758,36 @@ def execute(args):
                               'includes_periodic_checkpoint_io':not args.benchmark and checkpoint_interval>0,
                               'includes_final_checkpoint_and_render':False,
                               'sample_every':sample_every,'includes_configured_probe_and_diagnostic_samples':True,
-                              'scope':'coupled CFD+IB' if use_ib else 'fluid-only, no immersed boundary'},
+                              'scope':'coupled CFD+IB' if use_ib else 'fluid-only, no immersed boundary',
+                              'profiler_capture_steps':list(profile_window()) if profile_window() else None,
+                              'fast_division':{'enabled':bool(getattr(solver,'_xfast',False)),
+                                               'redone_steps':int(getattr(solver,'fast_division_redos',0))},
+                              'nvtx_ranges':nvtx_enabled},
                     'validation_level':('long-duration refined-grid experiment' if long_capture else 'short-time refined-grid demonstration') if not args.benchmark else 'performance benchmark',
                     'physical_validation':'not_established_by_single_run',
                     'physical_evidence':{'initial_time':start_time,'grid_cells_per_reference_length':cfg.reference_length/min(cfg.spacing),
                                          'rotations':np.linalg.norm(spec.get('omega',[0.,0.,0.]))*(solver.state.time-start_time)/(2*math.pi),
                                          'maximum_saved_wall_error':float(max(hist[:,9])),'maximum_saved_linear_residual':float(max(hist[:,10]))},
                     'artifacts':{'sharded_volume':'checkpoint/manifest.json' if not args.benchmark else None,'frames':'frames','html':'index.html'}}
+            if multi_body:
+                rows_info=rotor_rows(mesh)
+                loads=np.asarray(body_rows)[len(body_rows)//2:,2:].reshape(-1,len(body_names),6)
+                for k,info in enumerate(rows_info):
+                    info['rotations']=info['omega_norm']*(solver.state.time-start_time)/(2*math.pi)
+                    info['late_mean_force_on_body']=loads[:,k,0:3].mean(axis=0).tolist()
+                    info['late_mean_torque_on_body']=loads[:,k,3:6].mean(axis=0).tolist()
+                report['physical_evidence']['bodies']=rows_info
+                report['physical_evidence']['rotations']=max((info['rotations'] for info in rows_info),default=0.)
+                report['artifacts'].update(bodies='bodies.json',body_loads='body_loads.csv')
+            if all(item is not None for item in sections):
+                from .section_timing import rank_timing_report
+                roots=getattr(solver.ib,'root',None) if use_ib else None
+                roots=[] if roots is None else (list(roots) if isinstance(roots,(list,tuple)) else [roots])
+                rank_timing=rank_timing_report(sections,roots=roots)
+                write_json(out/'rank_timing.json',rank_timing)
+                report['timing']['per_rank_sections']={k:rank_timing[k] for k in ('ib_roots','median_fluid_ms_per_plane',
+                    'max_work_rank','max_work_ms_per_step','mean_work_ms_per_step','work_imbalance','ib_planes_equivalent')}
+                report['artifacts']['rank_timing']='rank_timing.json'
             if acoustic_clock is not None:
                 report['acoustic_capture'] = {
                     'enabled': True, 'frames': acoustic_clock.frames,
@@ -655,6 +801,8 @@ def execute(args):
                 }
                 report['artifacts']['acoustic_frames'] = 'acoustic_frames'
                 report['timing']['includes_acoustic_capture'] = True
+            if checkpoint_deadline is not None:
+                report['stopped_for_checkpoint'] = stopped_for_checkpoint
             write_json(out/'report.json',report)
             _plots(out,hist,pressure,spectrum)
             if not args.benchmark and not args.no_render and frame>=2:
@@ -670,7 +818,8 @@ def execute(args):
                 from .render_long3d import write_long_run_html
                 write_long_run_html(out)
             print(json.dumps({'output':str(out),'status':status,'world_size':world,'time':solver.state.time,'timing':report['timing'],'memory':memory},indent=2),flush=True)
-            exit_status=0 if status=='passed' else 2
+            clean_segment = stopped_for_checkpoint and all(checks.values())
+            exit_status=0 if status=='passed' or clean_segment else 2
         else:exit_status=0
         return exit_status
     except Exception as exc:
@@ -698,9 +847,13 @@ def main():
     parser.add_argument('--compile-rhs',action='store_true')
     parser.add_argument('--collective-timeout-seconds',type=float,default=240.,
         help='Positive collective watchdog timeout; large sharded checkpoint I/O may need a longer interval (default240).')
+    parser.add_argument('--checkpoint-at-unix-time', type=float,
+        help='Finish the active steps and write a restartable segment when rank zero reaches this UTC epoch.')
     parser.add_argument('--trim-cuda-cache-for-output',action='store_true',
         help='Synchronize and release unused Torch allocator caches around frame/checkpoint output; live FP64 states are unchanged.')
     parser.add_argument('--benchmark-with-ib',action='store_true');parser.add_argument('--warmup',type=int,default=3)
+    parser.add_argument('--no-rank-timing',action='store_true',
+        help='Do not record the per-rank fluid/halo/IB section times (rank_timing.json).')
     args=parser.parse_args()
     if args.steps is not None and args.steps<1:parser.error('--steps must be positive')
     if args.warmup<0:parser.error('--warmup must be nonnegative')

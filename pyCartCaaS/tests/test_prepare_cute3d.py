@@ -50,3 +50,28 @@ def test_stretched_slab(rank):
     mask = coefficients.viscosity_mask
     compare(f'stretched-slab-r{rank}', prepare_streamed_energy_fields(q, local_config, mask),
             prepare_streamed_energy_fields_cute(q, local_config, mask))
+
+
+def test_reference_flags_require_all_conserved_words_and_actual_prepared_stresses(monkeypatch):
+    from pycartcaas.core3d.config import CaseConfig3D
+    from pycartcaas.core3d.pml import reference_vector
+
+    monkeypatch.setenv('PCC_CUTE_PREPARE', 'split')
+    cfg = CaseConfig3D(nx=23, ny=19, nz=17, ns_flag=True, viscous_scheme='energy_stable',
+                       les_model='wale', periodic_axes='xyz')
+    ref = torch.as_tensor(reference_vector(cfg), device='cuda').view(5, 1, 1, 1)
+    q = ref.expand(5, 17, 19, 23).contiguous()
+    q[2, 6, 8, 9] += .03125
+    if float(ref[1, 0, 0, 0]) == 0.:
+        q[1, 4, 3, 5] = -0.
+    args = dict(strain=True, lean=True, omit_pressure=True, stress=True)
+    ordinary = prepare_streamed_energy_fields_cute(q, cfg, **args)
+    proof = prepare_streamed_energy_fields_cute(q, cfg, **args, reference_proof=True)
+    same = (q.view(torch.int64) == ref.view(torch.int64)).all(dim=0)
+    mu = ordinary[2]
+    expected = same & (ordinary[3] == 0).all(dim=0) & ((mu == 0) | ((mu > 2.**-250) & (mu < 2.**100)))
+    assert torch.equal(expected, proof[0][3] == 1.)
+    for component in (0, 1, 2, 4):
+        assert torch.equal(ordinary[0][component].view(torch.int64), proof[0][component].view(torch.int64))
+    for component in (2, 3):
+        assert torch.equal(ordinary[component].view(torch.int64), proof[component].view(torch.int64))

@@ -1,7 +1,7 @@
-"""Split prepare of core3d/prepare_cute.py: lean=True (kernel A skips the K and kappa planes) and the kernel B
-settings (cp.async staging SPLIT_ASYNC, the 48-plane column, the shared z ring SPLIT_ZQ, incremental strain
-stores SPLIT_INC, other tiles) must reproduce the split prepare with register prefetch and 16-plane columns (the
-reference settings OLD) BIT for bit (int64 views, signed zeros and NaN payloads included; K / kappa excluded under lean)
+"""core3d/prepare_cute.py, 2026-11-06 additions to the split prepare: lean=True (kernel A skips the K and kappa
+planes) and the kernel B settings (cp.async staging SPLIT_ASYNC, the 48-plane column, the shared z ring SPLIT_ZQ,
+incremental strain stores SPLIT_INC, other tiles) must reproduce the previous split prepare (register prefetch,
+16-plane columns) BIT for bit (int64 views, signed zeros and NaN payloads included; K / kappa excluded under lean)
 for periodic / non-periodic axes, both viscosity laws, with / without viscous mask, tile tails, slabs thinner than the
 z stencil and the column depth, exact zeros, NaN / Inf cells and the stretched PML slabs. lean refuses the fused mode
 and the gradient layout. End to end: make_compiled_streamed_energy_rhs (CuTe path, split prepare) with the default
@@ -164,7 +164,10 @@ def test_production_evaluate_lean_matches_full_prepare(rank, k, monkeypatch):
     table = E._schedule_table()
     full = ';'.join(f"{name}={','.join(_strip(e) for e in entries)}" for name, entries in table.items())
     results = {}
-    for label, sched in (('lean', None), ('full', full)):
+    for label, sched, register_pressure in (
+            ('lean', None, False), ('full', full, False), ('register_pressure', None, True), ('stress', None, True)):
+        monkeypatch.setenv('PCC_CUTE_PRESSURE_RECOMPUTE', '1' if register_pressure else '0')
+        monkeypatch.setenv('PCC_CUTE_STORED_STRESS', '1' if label == 'stress' else '0')
         if sched is None:
             monkeypatch.delenv(E.SCHEDULE_ENV, raising=False)
         else:
@@ -182,5 +185,55 @@ def test_production_evaluate_lean_matches_full_prepare(rank, k, monkeypatch):
         else:
             evaluate(q, current, out=out, stage=(k, aux0, current, dt))
             results[label] = (out.clone(), current.clone())
-    for a, b in zip(results['lean'], results['full']):
-        assert torch.equal(a.contiguous().view(torch.int64), b.contiguous().view(torch.int64)), (rank, k)
+    for label in ('lean', 'register_pressure', 'stress'):
+        for a, b in zip(results[label], results['full']):
+            assert torch.equal(a.contiguous().view(torch.int64), b.contiguous().view(torch.int64)), (label, rank, k)
+
+
+@pytest.mark.parametrize('k', (1, 2, 3))
+def test_cartesian_owned_xy_preserves_unwritten_and_pitched_storage(k):
+    from pycartcaas.core3d.pml import make_compiled_pml_rhs
+    base = S.stretched(backend='torch', device='cuda', streamed_energy_rhs=True, compile_rhs=True,
+                       fused_energy_kernels=True, energy_kernel_backend='cute_dsl')
+    cfg, coefficients, zslice = T.slab(base, 0)
+    q = zeros_state(cfg, 31)
+    shape = tuple(T.owned(q, zslice).shape)
+    _, nz, ny, nx = shape
+    window = (1, nx-3, 3, ny-2)
+    inside = torch.zeros(shape, dtype=torch.bool, device=q.device)
+    inside[:,:,window[2]:window[3],window[0]:window[1]] = True
+    generator = torch.Generator(device=q.device).manual_seed(7343)
+    current = torch.randn((3,*shape), generator=generator, dtype=q.dtype, device=q.device)
+    rollback = torch.randn((3,*shape), generator=generator, dtype=q.dtype, device=q.device)
+    dt = q.new_tensor(1e-4)
+    results = []
+    for bounds in (None, window):
+        run = make_compiled_pml_rhs(cfg, coefficients, owned_slice=zslice, owned_xy=bounds)
+        pitch = q.new_full((5,nz+2,ny,nx), -2.25)
+        out = pitch[:,:nz]
+        aux = current.clone()
+        target = q.new_full(current.shape, -3.75) if k == 1 else aux
+        before = target.clone()
+        run(q, aux, out=out, stage=(k, None if k == 1 else rollback, target, dt))
+        assert bool((pitch[:,nz:] == -2.25).all())
+        if bounds:
+            assert bool((out[~inside] == -2.25).all())
+            assert torch.equal(target[:,~inside].view(torch.int64), before[:,~inside].view(torch.int64))
+        results.append((out[inside].view(torch.int64), target[:,inside].view(torch.int64)))
+    for full, windowed in zip(*results):
+        assert torch.equal(full, windowed)
+
+
+def test_cached_width_factors_follow_metric_version_and_stream():
+    hs = [torch.linspace(.003, .028, 73, device='cuda', dtype=torch.float64) for _ in range(3)]
+    first = P._mesh_width_factors(hs)
+    other = torch.cuda.Stream()
+    with torch.cuda.stream(other):
+        second = P._mesh_width_factors(hs)
+        for h, a, b in zip(hs, first, second):
+            assert a is b and torch.equal(b.view(torch.int64), h.pow(2/3).view(torch.int64))
+    other.synchronize()
+    hs[0].mul_(1.25)
+    third = P._mesh_width_factors(hs)
+    assert third[0] is not first[0] and third[1] is first[1]
+    assert torch.equal(third[0].view(torch.int64), hs[0].pow(2/3).view(torch.int64))

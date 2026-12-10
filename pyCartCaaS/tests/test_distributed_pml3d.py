@@ -156,6 +156,55 @@ def test_real_three_rank_gloo_pml_q_aux_stage_parity_and_restart(tmp_path):
     np.testing.assert_allclose(np.concatenate(newa,axis=2),np.concatenate(auxpieces,axis=2),rtol=0.,atol=8e-13)
 
 
+def _incident_worker(rank, directory, backend):
+    from pycartcaas.core3d.incident import PlaneWaveIncidence, acoustic_wave
+    torch.set_num_threads(1)
+    root = Path(directory)
+    device = 'cpu'
+    if backend=='nccl':
+        torch.cuda.set_device(rank)
+        device=f'cuda:{rank}'
+    dist.init_process_group(backend, init_method='file://'+str(root/'group'), rank=rank, world_size=2,
+                            timeout=timedelta(seconds=90))
+    try:
+        for boundary in ('nonlinear_pml', 'sponge'):
+            cfg = CaseConfig3D(nx=30, ny=16, nz=19, length_x=3., length_y=2., length_z=2.,
+                               freestream_velocity=(.3,.15,-.1), periodic_axes=('y','z'),
+                               pml_cells=7, sponge_cells=7, boundary_condition=boundary,
+                               ns_flag=1, viscous_scheme='energy_stable', reynolds=200.,
+                               backend='torch', device=device, filter_sigma=.01)
+            reference = Solver3D.initialize(cfg)
+            local = DistributedSolver3D.initialize(cfg)
+            kz = 2*np.pi/cfg.length_z
+            for solver in (reference,local):
+                modes = []
+                for kx in (-3.,3.):
+                    k = (kx,0.,kz)
+                    modes.append(acoustic_wave(cfg.velocity, np.dot(cfg.velocity,k)+np.linalg.norm(k), k, 1.e-3j))
+                solver.set_incident_field(PlaneWaveIncidence(solver,modes))
+            slab = slice(local.layout.z_start,local.layout.z_stop)
+            for step in range(4):
+                reference.step(.001)
+                report = local.step(.001)
+                torch.testing.assert_close(local.state.q, reference.state.q[:,slab], atol=2.e-13, rtol=0.)
+                if boundary=='nonlinear_pml':
+                    torch.testing.assert_close(local.state.pml_aux,reference.state.pml_aux[:,:,slab],atol=2.e-13,rtol=0.)
+                    assert report['pml']['auxiliary_halo_exchange']
+                if step==1:
+                    save_checkpoint(local,root/boundary)
+                    local = DistributedSolver3D.initialize(cfg)
+                    load_checkpoint(local,root/boundary)
+                    assert len(local.incident.waves)==2
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize('backend',['gloo',pytest.param('nccl',marks=pytest.mark.skipif(
+    torch.cuda.device_count()<2,reason='requires two CUDA GPUs'))])
+def test_oblique_incident_faces_distributed_sponge_and_pml_restart(tmp_path,backend):
+    mp.spawn(_incident_worker,args=(str(tmp_path),backend),nprocs=2,join=True)
+
+
 def _repartition_worker(rank,world,init_file,directory):
     torch.set_num_threads(1)
     dist.init_process_group('gloo',init_method='file://'+init_file,rank=rank,world_size=world,

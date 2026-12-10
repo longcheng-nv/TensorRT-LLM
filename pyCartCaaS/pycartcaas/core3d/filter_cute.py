@@ -30,6 +30,8 @@ K_SIGMA, K_C20, K_C15, K_C6, K_C64, K_ZERO, K_INV64 = range(7)
 # PIPE: stage plane p+1 (global loads issued before the passes of plane p, stored into the other half
 # of a double-buffered shared tile afterwards) - the load latency hides behind the x/y/z passes.
 PIPE_ENV = 'PCC_CUTE_FILTER_PIPE'
+# PCC_CUTE_FILTER_PIPE=async[N] (N = 2..8, default 4): a ring of N raw-plane buffers filled by cp.async, N - 1
+# planes ahead of the passes (no registers hold the loads in flight); every value and pass is the same.
 _KERNELS = {}
 _CONSTANTS = {}
 
@@ -45,11 +47,27 @@ def _constants(sigma, device):
     return buffer
 
 
-def _build(PX, PY, PIPE=True):
+def _pipe_mode():
+    """(PIPE, NB) from PCC_CUTE_FILTER_PIPE: '0' (default) / '1' (register double buffer) / 'async[N]'."""
+    import os
+    value = os.environ.get(PIPE_ENV, '0').strip().lower() or '0'
+    if value in ('0', '1'):
+        return value == '1', 0
+    if value.startswith('async'):
+        nb = int(value[5:] or 4)
+        if not 2 <= nb <= 8:
+            raise ValueError(f'{PIPE_ENV}=asyncN needs 2 <= N <= 8')
+        return False, nb
+    raise ValueError(f'{PIPE_ENV} must be 0, 1 or async[N]')
+
+
+def _build(PX, PY, PIPE=True, NB=0):
     import cutlass
     import cutlass.cute as cute
     from cutlass.utils import SmemAllocator
+    from cutlass.cute.nvgpu import cpasync
     from cuda.bindings import driver as cuda_driver
+    assert not (PIPE and NB)
 
     T = THREADS
     NSTAGE = (NRAW + T - 1) // T
@@ -61,7 +79,8 @@ def _build(PX, PY, PIPE=True):
         tid, _, _ = cute.arch.thread_idx()
         bx, by, bz = cute.arch.block_idx()
         smem = SmemAllocator()
-        sR = smem.allocate_tensor(cutlass.Float64, cute.make_layout(2 * NRAW if PIPE else NRAW), byte_alignment=16)
+        sR = smem.allocate_tensor(cutlass.Float64, cute.make_layout((NB if NB else 2 if PIPE else 1) * NRAW),
+                                  byte_alignment=16)
         sF = smem.allocate_tensor(cutlass.Float64, cute.make_layout(NFX), byte_alignment=16)
 
         plane = Y * X
@@ -124,6 +143,30 @@ def _build(PX, PY, PIPE=True):
         q5 = q0
         cbase = comp * Zo * plane
         hbase = comp * 3 * plane
+        # The cp.async atom, its layout and helper exist in every variant: the staged plane loop below names them
+        # (inside const_expr branches), and the DSL collects every name its body uses.
+        cpa1 = cute.make_copy_atom(cpasync.CopyG2SOp(), cutlass.Float64, num_bits_per_copy=64)
+        cpl1 = cute.make_layout(1)
+
+        def acp(atom, lay, gsrc, goff, sdst, soff):
+            # One FP64 (8 bytes): gsrc[goff] -> sdst[soff] (captures no kernel value: DSL closure rule).
+            cute.copy(atom, cute.make_tensor(gsrc.iterator + goff, lay), cute.make_tensor(sdst.iterator + soff, lay))
+
+        if cutlass.const_expr(NB > 0):
+            # Prologue: planes z0 - 3 .. z0 + NB - 5 into ring slots 0 .. NB - 2, one cp.async group each.
+            for s_ in cutlass.range_constexpr(NB - 1):
+                pf = z0 - 3 + s_
+                if pf < z1 + 3:
+                    for k in cutlass.range_constexpr(NSTAGE):
+                        r = tid + k * T
+                        if r < NRAW:
+                            if pf < 0:
+                                acp(cpa1, cpl1, gLo, hbase + (pf + 3) * plane + sidx[k], sR, s_ * NRAW + r)
+                            elif pf >= Zo:
+                                acp(cpa1, cpl1, gHi, hbase + (pf - Zo) * plane + sidx[k], sR, s_ * NRAW + r)
+                            else:
+                                acp(cpa1, cpl1, gQ, cbase + pf * plane + sidx[k], sR, s_ * NRAW + r)
+                cute.arch.cp_async_commit_group()
         if cutlass.const_expr(PIPE):
             # Prologue: plane z0 - 3 into half 0.
             pf = z0 - 3
@@ -140,7 +183,27 @@ def _build(PX, PY, PIPE=True):
                     sR[r] = v
             cute.arch.sync_threads()
         for p in range(z0 - 3, z1 + 3):
-            if cutlass.const_expr(PIPE):
+            if cutlass.const_expr(NB > 0):
+                # Plane p has landed once at most NB - 2 younger groups are pending; the barrier makes every
+                # thread's copies visible and orders the previous iteration (its x pass read the slot of plane
+                # p - 1, its y pass read sF) before the copy of plane p + NB - 1 into that slot.
+                cute.arch.cp_async_wait_group(NB - 2)
+                cute.arch.sync_threads()
+                boff = ((p - z0 + 3) % NB) * NRAW
+                pn = p + (NB - 1)
+                if pn < z1 + 3:
+                    nslot = ((pn - z0 + 3) % NB) * NRAW
+                    for k in cutlass.range_constexpr(NSTAGE):
+                        r = tid + k * T
+                        if r < NRAW:
+                            if pn < 0:
+                                acp(cpa1, cpl1, gLo, hbase + (pn + 3) * plane + sidx[k], sR, nslot + r)
+                            elif pn >= Zo:
+                                acp(cpa1, cpl1, gHi, hbase + (pn - Zo) * plane + sidx[k], sR, nslot + r)
+                            else:
+                                acp(cpa1, cpl1, gQ, cbase + pn * plane + sidx[k], sR, nslot + r)
+                cute.arch.cp_async_commit_group()       # an empty group past the last plane keeps the count
+            elif cutlass.const_expr(PIPE):
                 boff = ((p - z0 + 3) % 2) * NRAW
                 # Issue the loads of plane p + 1 now; they land in registers during the passes.
                 pn = p + 1
@@ -259,7 +322,7 @@ def filter_owned_cute(q, lower, upper, sigma, *, periodic_x, periodic_y, out=Non
     constants = _constants(sigma, q.device)
     args, aligns = cute_wrap_all((q, lower, upper, out, constants))
     import os
-    flags = (bool(periodic_x), bool(periodic_y), os.environ.get(PIPE_ENV, '0') == '1')
+    flags = (bool(periodic_x), bool(periodic_y), *_pipe_mode())
     key = (str(q.device), flags, aligns)
     nchunk = (zo + ZC - 1) // ZC
     grid = ((nx + TX - 1) // TX, (ny + TY - 1) // TY, 5 * nchunk)

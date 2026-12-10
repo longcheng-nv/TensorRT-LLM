@@ -1,0 +1,8 @@
+{
+  "schema": "pycartcaas-direction-divide-twins-v1",
+  "targets": [
+    [[0,true,false,true,false,1,false,true,true,true,0,true,true,true,2,false,true,true,true,true,1,false,true,false,false,false,true,0,0,false,true,false,[8,32],false,false,1,true,true,true,0,256.0,2,1,[],3,true,false,true,0,false,false,[],0,false,0,0,false,0.0,0,false,false,false,-1,0,false,-1,false,false,0,[],false,[false,false,false,false],[32,4,48],0,0,[],0,[],[]],[16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16],2],
+    [[1,true,false,true,false,1,false,true,true,true,3,true,false,false,2,false,true,true,true,true,0,true,false,true,false,false,false,0,0,false,false,false,[8,32],false,false,1,true,true,true,0,256.0,2,1,[],3,true,false,true,0,false,false,[],0,false,0,0,false,0.0,0,false,false,false,-1,0,false,-1,false,false,0,[],false,[false,false,false,false],[32,4,48],0,0,[],0,[],[]],[16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16],2],
+    [[2,true,false,true,false,1,false,true,true,true,3,true,false,false,2,true,true,true,true,true,1,true,false,true,true,false,true,1,0,false,false,false,[32,16],true,false,4,true,true,true,1,0.0,2,1,[],0,false,false,false,0,false,false,[],0,false,0,0,false,0.0,0,false,false,false,-1,0,false,-1,false,false,0,[],false,[false,false,false,false],[],0,0,[],0,[],[]],[16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16],2]
+  ]
+}

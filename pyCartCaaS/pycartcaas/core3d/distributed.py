@@ -8,6 +8,7 @@ volume.  The same SSPRK3, pressure-preserving IB hook and filters are used by
 """
 from __future__ import annotations
 from dataclasses import dataclass,asdict,replace
+import json
 import math
 import numpy as np
 import torch
@@ -36,6 +37,64 @@ class DistributedState3D(State3D):
     def shape(self):return tuple(self.q.shape[1:])
 
 
+def _cartesian_layout(config, grid, rank, world, block, cuts, mapping, group):
+    from functools import partial
+    import os
+    import socket
+    from .brick_halo import BrickLayout, node_block_from_hosts, normalize_brick_rank_map
+
+    shape = (config.nx, config.ny, config.nz)
+    host = os.environ.get("PCC_ALLOCATED_HOST") or os.environ.get("SLURMD_NODENAME") or socket.gethostname()
+    # Every participant enters the same startup collective even when a peer
+    # accidentally omits the map. Fail before sending incompatible halo shapes.
+    error = None
+    try:
+        mapping = normalize_brick_rank_map(mapping, world)
+        if cuts is not None:
+            cuts = tuple(tuple(axis) for axis in cuts)
+        block = block if isinstance(block, str) else tuple(block)
+    except (TypeError, ValueError) as exc:
+        error = str(exc)
+        mapping, cuts, block = None, None, None
+    use_physical = os.getenv("PCC_CARTESIAN_PHYSICAL_HOSTS")=="1"
+    reference_faces=os.getenv("PCC_RHS_REFERENCE_FACES")
+    certificate=(reference_faces,os.getenv("PCC_RHS_TRANSPORT"),os.getenv("PCC_RHS_PIPELINE_FACES"),os.getenv("PCC_RHS_REFERENCE_VERDICT")) if reference_faces in ("wan","all") else None
+    dc_band = os.getenv("PCC_DC_FACE_SUMMARY") == "band"
+    dc_prefetch = os.getenv("PCC_DC_FACE_PREFETCH")
+    placement = (grid, block, cuts, mapping, use_physical, certificate, dc_band, dc_prefetch,
+                 os.getenv("PCC_CFL_STAGE_VERDICT")=="1", os.getenv("PCC_FILTER_TRANSPORT"))
+    record = (host, placement, error)
+    records = [record]
+    if world > 1:
+        records = [None] * world
+        dist.all_gather_object(records, record, group=group)
+    for _, other, error in records:
+        if error is not None:
+            raise ValueError(error)
+        if other != placement:
+            raise ValueError("All Cartesian ranks must use the same process grid, node block, cuts and brick_rank_map")
+    factory = BrickLayout
+    if cuts is not None:
+        from .brick_cuts import ExplicitBrickLayout
+        factory = partial(ExplicitBrickLayout, cuts_xyz=cuts)
+    if mapping is not None:
+        factory = partial(factory, brick_rank_map=mapping)
+    hosts = [r[0] for r in records]
+    if block == "auto":
+        block = node_block_from_hosts(shape, grid, config.periodic_axes, hosts, layout_factory=factory,
+                                     allow_unequal=use_physical)
+    if use_physical:
+        from .rhs_host_groups import RhsHostGroups
+        factory=partial(factory,physical_host_ids=RhsHostGroups.from_labels(hosts).nodes)
+    layout = factory(shape, grid, rank, config.periodic_axes, block)
+    if mapping is not None or use_physical:
+        size = math.prod(layout.ranks_per_node_xyz)
+        groups = [hosts[start:start + size] for start in range(0, world, size)]
+        if any(len(set(chunk)) != 1 for chunk in groups) or (not use_physical and len(set(hosts)) != len(groups)):
+            raise ValueError("brick_rank_map requires contiguous physical ranks per host matching ranks_per_node_xyz")
+    return layout
+
+
 class DistributedSolver3D(Solver3D):
     """Global configuration, owned ``state.q``, and collective solver methods.
 
@@ -45,19 +104,45 @@ class DistributedSolver3D(Solver3D):
     opt-in and failures propagate.  A process group is not initialized here.
     """
     @classmethod
-    def initialize(cls,config=None,*,process_group=None,ib=None,halo_width=6,z_bounds=None):
+    def initialize(cls,config=None,*,process_group=None,ib=None,halo_width=6,z_bounds=None,
+                   process_grid=None,ranks_per_node_xyz=(1,1,1),compress_inter_node=False,rhs_tile_depth=None,sparse_brick_dc=False,overlap_brick_rhs=False,pressure_gated_dc=False,reuse_cfl_halo=False,owned_pressure_dc=False,operator_rhs_halo=False,process_cuts_xyz=None,trim_rhs_tiles=False,brick_rank_map=None):
         config=config or CaseConfig3D(backend='torch')
         if config.backend!='torch':raise ValueError('DistributedSolver3D requires backend=torch')
         if process_group is not None and not dist.is_initialized():
             raise RuntimeError('Initialize torch.distributed before supplying a process group')
+        if config.wall_refinement is not None:
+            from .mesh import wall_config
+            config=wall_config(config,getattr(ib,"points",None))
         rank=dist.get_rank(process_group) if dist.is_initialized() else 0
         world=dist.get_world_size(process_group) if dist.is_initialized() else 1
+        if process_grid is not None:
+            from .cartesian import CartesianSolver3D
+            if math.prod(process_grid)!=world or z_bounds is not None or halo_width!=6:
+                raise ValueError("Cartesian process grid must use all ranks with six-cell halos and no z-slab bounds")
+            layout = _cartesian_layout(config, tuple(process_grid), rank, world, ranks_per_node_xyz,
+                                       process_cuts_xyz, brick_rank_map, process_group)
+            return CartesianSolver3D(config,layout,process_group,ib,compress_inter_node=compress_inter_node,rhs_tile_depth=rhs_tile_depth,sparse_brick_dc=sparse_brick_dc,overlap_brick_rhs=overlap_brick_rhs,pressure_gated_dc=pressure_gated_dc,reuse_cfl_halo=reuse_cfl_halo,owned_pressure_dc=owned_pressure_dc,operator_rhs_halo=operator_rhs_halo,trim_rhs_tiles=trim_rhs_tiles)
+        if compress_inter_node or rhs_tile_depth is not None or sparse_brick_dc or overlap_brick_rhs or pressure_gated_dc or reuse_cfl_halo or owned_pressure_dc or operator_rhs_halo or process_cuts_xyz is not None or trim_rhs_tiles or brick_rank_map is not None:
+            raise ValueError("Halo compression and RHS tiling require an explicit Cartesian grid")
+        if isinstance(ranks_per_node_xyz, str) and ranks_per_node_xyz == "auto":
+            raise ValueError("Automatic node selection requires a Cartesian process grid")
         # z_bounds (optional): an explicit, execution-only z decomposition (same on every rank).
         layout=SlabLayout(config.nz,config.ny,config.nx,rank,world,halo_width,config.device,
                           None if z_bounds is None else tuple(z_bounds))
         return cls(config,layout,process_group=process_group,ib=ib)
 
     def __init__(self,config,layout,*,process_group=None,ib=None):
+        if getattr(config,'body_force',None) is not None:
+            raise NotImplementedError('body_force is supported by the serial Solver3D only (not yet the z slabs)')
+        if getattr(config,'viscous_bounds',None) is not None:
+            raise NotImplementedError('viscous_bounds is supported by the serial Solver3D only (not yet the z slabs)')
+        from .mesh import cfl_spacings,is_wall_mesh
+        self._cfl_spacing=cfl_spacings(config)
+        self._wall_mesh=is_wall_mesh(config.mesh)
+        if config.channel_wall_planes is not None:
+            raise NotImplementedError("two-sided channel flux closure currently requires a single-volume solver")
+        if config.wall_refinement and json.loads(config.wall_refinement).get("regrid_every",0):
+            raise NotImplementedError("online repartitioning of a moving wall grid is available on the single-volume solver")
         self.config=self.global_config=config;self.layout=layout
         self.rank=layout.rank;self.world_size=layout.world_size;self.device=config.device
         self.process_group=process_group;self.ib=ib
@@ -99,6 +184,7 @@ class DistributedSolver3D(Solver3D):
             g=layout.halo_width
             self.pml_coefficients=PMLCoefficients.build(config,b,
                 z_start=layout.z_start-g,z_stop=layout.z_stop+g)
+            self.pml_coefficients.auxiliary_z_halo=self._auxiliary_z_halo
             if config.compact_pml_aux:
                 from .pml_compact import CompactPMLAux
                 self.state.pml_aux=CompactPMLAux.zeros(config,layout.owned_shape,z_start=layout.z_start,like=q)
@@ -114,6 +200,9 @@ class DistributedSolver3D(Solver3D):
             lambda q:filter_axis(q,cfg.filter_sigma,-2,'y' in cfg.periodic_axes),
             lambda q:filter_axis(q,cfg.filter_sigma,-3,True),
         )
+        if self._wall_mesh:
+            from .mesh import wall_filter_pass
+            filters=tuple(wall_filter_pass(cfg,j,op,q) for j,op in enumerate(filters))
         self._local_valid=lambda q:_torch_valid(q,config.gamma)
         self._local_cfl=self._cfl_components
         self._aux_finite=None
@@ -123,7 +212,11 @@ class DistributedSolver3D(Solver3D):
                 from .viscous_gpu import make_compiled_direct_rhs
                 self._local_rhs=make_compiled_direct_rhs(cfg,self.sponge,self.reference)
             else:self._local_rhs=make_compiled_rhs(cfg,self.sponge,self.reference)
-            filters=tuple(torch.compile(f,fullgraph=True) for f in filters)
+            if self._wall_mesh:
+                from .mesh import compile_wall_passes
+                filters=compile_wall_passes(filters,cfg)
+            else:
+                filters=tuple(torch.compile(f,fullgraph=True) for f in filters)
             self._local_valid=torch.compile(self._local_valid,fullgraph=True)
             self._local_cfl=torch.compile(self._local_cfl,fullgraph=True)
             # Same predicate as the eager check, fused into one pass over the auxiliary storage.
@@ -140,7 +233,7 @@ class DistributedSolver3D(Solver3D):
         self._pml_stage_rhs=self._make_stage_operator(cfg,owned_slice=layout.owned_slice)
         self._dc_filter=None
         if config.dc_filter_enabled:
-            if getattr(config,'dc_filter_backend','torch')=='cute_dsl' and not set(config.periodic_axes)&{'y','z'}:
+            if not self._wall_mesh and getattr(config,'dc_filter_backend','torch')=='cute_dsl' and not set(config.periodic_axes)&{'y','z'}:
                 # In-place sensor-gated CuTe passes directly on the owned stage register: x and y
                 # need no halo; the z pass reads 3 exchanged face planes per side (its reach), so no
                 # padded copy or owned extraction is made. Owned results equal the padded passes.
@@ -153,13 +246,31 @@ class DistributedSolver3D(Solver3D):
                     lambda q:adaptive_filter_axis(q,cfg.gamma,-3,'z' in config.periodic_axes,cfg.dc_filter_threshold,cfg.dc_filter_scale,
                         index_offset=cfg.global_z_first,global_length=config.nz),
                 )
-                if config.compile_rhs:dc=tuple(torch.compile(f,fullgraph=True) for f in dc)
+                if self._wall_mesh:
+                    dc=tuple(wall_filter_pass(cfg,j,op,q) for j,op in enumerate(dc))
+                if config.compile_rhs:
+                    dc=(compile_wall_passes(dc,cfg) if self._wall_mesh else
+                        tuple(torch.compile(f,fullgraph=True) for f in dc))
                 self._dc_passes=dc;self._dc_filter=self._dc_owned
+
+    def _rare_division_raised(self):
+        """Collective: did any rank's fast X division meet a rare numerator this step? (flag cleared)"""
+        from . import energy_cute
+        flag=energy_cute.rare_flag(self.state.q.device)
+        raised=self._reduce(flag[:1].to(torch.float64),dist.ReduceOp.MAX)
+        flag.zero_()
+        return bool(float(raised)>0)
 
     def _reduce(self,value,operation):
         value=value.clone()
         if self.world_size>1:dist.all_reduce(value,op=operation,group=self.process_group)
         return value
+
+    def _auxiliary_z_halo(self, view):
+        """Exchange the two z halos of one oblique-PML strip on a periodic tangent."""
+        from dataclasses import replace
+        strip = replace(self.layout, nx=view.shape[-1], ny=view.shape[-2])
+        return exchange_halos(view.contiguous(), strip, periodic=True, group=self.process_group)
 
     def _local_sponge(self):
         c=self.config;l=self.layout;g=l.halo_width
@@ -184,14 +295,22 @@ class DistributedSolver3D(Solver3D):
         A custom consumer that switches CUDA streams must enqueue its reads and
         call ``_halo_workspace.record_output_use()`` before the next refresh.
         """
-        return exchange_halos(self.state.q if q is None else q,self.layout,
-            periodic='z' in self.config.periodic_axes,reference=self.reference,
-            group=self.process_group,out=self.padded_q,workspace=self._halo_workspace)
+        timer=getattr(self,'section_timer',None)
+        if timer is not None:timer.push('halo')
+        try:
+            return exchange_halos(self.state.q if q is None else q,self.layout,
+                periodic='z' in self.config.periodic_axes,reference=self.reference,
+                group=self.process_group,out=self.padded_q,workspace=self._halo_workspace)
+        finally:
+            if timer is not None:timer.pop()
 
     def _rhs_owned(self,q):
         out=self._local_rhs(self.refresh_halos(q))
         owned=out[:,self.layout.owned_slice].contiguous()
         self._halo_workspace.record_output_use()
+        target=getattr(self,'_sponge_incident_reference',None)
+        if target is not None and self.config.boundary_condition=='sponge':
+            owned.add_(self.sponge[self.layout.owned_slice]*(target-self.reference))
         return owned
 
     def _rhs_coupled(self,q,aux):
@@ -222,10 +341,10 @@ class DistributedSolver3D(Solver3D):
 
     def _filter_owned(self,q):
         if not self.config.filter_sigma:return q
-        if getattr(self.config,'filter_backend','torch')=='cute_dsl':return self._filter_owned_cute(q)
+        if not self._wall_mesh and getattr(self.config,'filter_backend','torch')=='cute_dsl':return self._filter_owned_cute(q)
         # Every rank must take the same filter path (they exchange different halo contents), so
         # the choice depends on the smallest slab of the whole decomposition, not on this rank's.
-        if self.config.overlap_halo and self.layout.min_local_nz>2*self.layout.halo_width:
+        if not self._wall_mesh and self.config.overlap_halo and self.layout.min_local_nz>2*self.layout.halo_width:
             return self._filter_owned_overlap(q)
         padded=self.refresh_halos(q)
         for run in self._filter_passes:padded=run(padded)
@@ -286,7 +405,7 @@ class DistributedSolver3D(Solver3D):
     def halo_workspace_metadata(self):
         owned=self.state.q.numel()*self.state.q.element_size()
         ref=self._filtered_reference_xy
-        overlap=self.config.overlap_halo and self.layout.min_local_nz>2*self.layout.halo_width
+        overlap=not self._wall_mesh and self.config.overlap_halo and self.layout.min_local_nz>2*self.layout.halo_width
         return {'staging_nbytes':self._halo_workspace.staging_nbytes,
                 'padded_output_nbytes':self._halo_workspace.output_nbytes,
                 'overlap_background_filter_active':overlap,
@@ -295,21 +414,36 @@ class DistributedSolver3D(Solver3D):
                 'filtered_reference_xy_nbytes':0 if ref is None else ref.numel()*ref.element_size(),
                 'scope':'Persistent halos plus named filter outputs; eager/compiled kernel temporaries remain separate.'}
 
+    def _dc_pressure(self,q):
+        """PCC_DC_SPARSE=2: the (nz, ny, nx) pressure scratch shared by the sparse x -> y -> z passes, else None."""
+        from .dc_filter_cute import sparse_pressure_enabled
+        if not sparse_pressure_enabled():return None
+        shape=tuple(q.shape[1:])
+        scratch=getattr(self,'_dc_pressure_scratch',None)
+        if scratch is None or tuple(scratch.shape)!=shape or scratch.device!=q.device:
+            scratch=self._dc_pressure_scratch=q.new_empty(shape)
+        return scratch
+
     def _dc_owned_cute(self,q):
         """Adaptive DC filter x -> y -> z passes in place on the owned register (CuTe DSL)."""
         from .dc_filter_cute import adaptive_filter_axis_inplace,adaptive_filter_z_halo_inplace
         from .halo import exchange_face_planes
-        c=self.local_config;l=self.layout;g=3
-        adaptive_filter_axis_inplace(q,c.gamma,-1,'x' in self.config.periodic_axes,c.dc_filter_threshold,c.dc_filter_scale)
-        adaptive_filter_axis_inplace(q,c.gamma,-2,False,c.dc_filter_threshold,c.dc_filter_scale)
+        from .nvtx import nvtx_range
+        c=self.local_config;l=self.layout;g=3;pressure=self._dc_pressure(q)
+        with nvtx_range('fluid:dc_x'):
+            adaptive_filter_axis_inplace(q,c.gamma,-1,'x' in self.config.periodic_axes,c.dc_filter_threshold,c.dc_filter_scale,
+                pressure=pressure)
+        with nvtx_range('fluid:dc_y'):
+            adaptive_filter_axis_inplace(q,c.gamma,-2,False,c.dc_filter_threshold,c.dc_filter_scale,pressure=pressure)
         buffers=getattr(self,'_dc_face_buffers',None)
         shape=(5,g,l.ny,l.nx)
         if buffers is None or tuple(buffers[0].shape)!=shape or buffers[0].device!=q.device:
             buffers=self._dc_face_buffers=(q.new_empty(shape),q.new_empty(shape))
         lower,upper=exchange_face_planes(q,l,g,periodic=False,reference=self.reference,
             group=self.process_group,lower=buffers[0],upper=buffers[1])
-        adaptive_filter_z_halo_inplace(q,lower,upper,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
-            index_offset=l.z_start-g,global_length=self.config.nz)
+        with nvtx_range('fluid:dc_z'):
+            adaptive_filter_z_halo_inplace(q,lower,upper,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
+                index_offset=l.z_start-g,global_length=self.config.nz,pressure=pressure)
         return q
 
     def _dc_split_buffers(self,q):
@@ -331,32 +465,39 @@ class DistributedSolver3D(Solver3D):
         values, so the result equals _dc_owned_cute bit for bit."""
         from .dc_filter_cute import adaptive_filter_axis_inplace,adaptive_filter_z_halo_inplace
         from .halo import begin_face_planes
-        c=self.local_config;l=self.layout;g=3
-        adaptive_filter_axis_inplace(q,c.gamma,-1,'x' in self.config.periodic_axes,c.dc_filter_threshold,c.dc_filter_scale)
-        adaptive_filter_axis_inplace(q,c.gamma,-2,False,c.dc_filter_threshold,c.dc_filter_scale)
+        from .nvtx import nvtx_range
+        c=self.local_config;l=self.layout;g=3;pressure=self._dc_pressure(q)
+        with nvtx_range('fluid:dc_x'):
+            adaptive_filter_axis_inplace(q,c.gamma,-1,'x' in self.config.periodic_axes,c.dc_filter_threshold,c.dc_filter_scale,
+                pressure=pressure)
+        with nvtx_range('fluid:dc_y'):
+            adaptive_filter_axis_inplace(q,c.gamma,-2,False,c.dc_filter_threshold,c.dc_filter_scale,pressure=pressure)
         lower,upper,band_lo,band_hi,stand_lo,stand_hi=self._dc_split_buffers(q)
         n=l.local_nz
         band_lo.copy_(q[:,:6]);band_hi.copy_(q[:,n-6:])
         pending=begin_face_planes(q,l,g,periodic=False,reference=self.reference,group=self.process_group,
                                   lower=lower,upper=upper)
-        adaptive_filter_z_halo_inplace(q,stand_lo,stand_hi,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
-            index_offset=l.z_start-g,global_length=self.config.nz)
+        with nvtx_range('fluid:dc_z'):
+            adaptive_filter_z_halo_inplace(q,stand_lo,stand_hi,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
+                index_offset=l.z_start-g,global_length=self.config.nz,pressure=pressure)
         return pending,band_lo,band_hi
 
     def _dc_owned_cute_finish(self,q,state):
         from .dc_filter_cute import adaptive_filter_z_halo_inplace
+        from .nvtx import nvtx_range
         pending,band_lo,band_hi=state
         c=self.local_config;l=self.layout;g=3;n=l.local_nz
         lower,upper=pending.finish()
         _,_,_,_,stand_lo,stand_hi=self._dc_split_buffers(q)
-        # [lower | original planes 0..5 | stand-in]: planes 0..2 exact
-        adaptive_filter_z_halo_inplace(band_lo,lower,stand_hi,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
-            index_offset=l.z_start-g,global_length=self.config.nz)
-        # [stand-in | original planes n-6..n-1 | upper]: planes n-3..n-1 exact
-        adaptive_filter_z_halo_inplace(band_hi,stand_lo,upper,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
-            index_offset=l.z_start+n-6-g,global_length=self.config.nz)
-        q[:,:3]=band_lo[:,:3]
-        q[:,n-3:]=band_hi[:,3:]
+        with nvtx_range('fluid:dc_z_faces'):
+            # [lower | original planes 0..5 | stand-in]: planes 0..2 exact
+            adaptive_filter_z_halo_inplace(band_lo,lower,stand_hi,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
+                index_offset=l.z_start-g,global_length=self.config.nz)
+            # [stand-in | original planes n-6..n-1 | upper]: planes n-3..n-1 exact
+            adaptive_filter_z_halo_inplace(band_hi,stand_lo,upper,c.gamma,c.dc_filter_threshold,c.dc_filter_scale,
+                index_offset=l.z_start+n-6-g,global_length=self.config.nz)
+            q[:,:3]=band_lo[:,:3]
+            q[:,n-3:]=band_hi[:,3:]
         return q
 
     def _ib_dc_overlap_active(self):
@@ -370,7 +511,7 @@ class DistributedSolver3D(Solver3D):
         finishes the DC first. Otherwise the IB, the face planes and the rim reset touch disjoint
         cells, so the state is the same bit for bit while the IB root no longer waits for its
         neighbours' DC faces before projecting."""
-        if not self._ib_dc_overlap_active():
+        if not self._ib_dc_overlap_active() or getattr(self,'incident',None) is not None:
             return super()._project(q,dt,time)
         self._farfield(q)
         state=[self._dc_owned_cute_begin(q)]
@@ -381,9 +522,13 @@ class DistributedSolver3D(Solver3D):
         # The IB calls this (local, non-collective) right before it reads support cells of the
         # current pose, if that support is not clear of the face planes / rims.
         self.ib._support_read_hook=(finish,self.layout,tuple(self.config.periodic_axes))
+        timer=getattr(self,'section_timer',None)
+        if timer is not None:
+            self.ib._section_timer=timer;timer.push('ib_local')
         try:
             diagnostic=self.ib.apply(q,dt,time)
         finally:
+            if timer is not None:timer.pop()
             self.ib._support_read_hook=None
             finish()   # every rank posted the exchange, so waiting cannot strand a peer
         self._farfield(q)
@@ -396,8 +541,20 @@ class DistributedSolver3D(Solver3D):
         self._halo_workspace.record_output_use()
         return owned
 
+    def set_incident_field(self,incident):
+        if self.pml_coefficients is None:
+            if incident is not None:
+                if not hasattr(self,'_sponge_incident_reference'):
+                    self._sponge_incident_reference=self.reference.expand_as(self.state.q).clone()
+            elif hasattr(self,'_sponge_incident_reference'):
+                del self._sponge_incident_reference
+        super().set_incident_field(incident)
+
     def _farfield(self,q):
-        return owned_physical_rim(q,self.layout,self.config.periodic_axes,value=self.reference)
+        value=getattr(self,'_sponge_incident_reference',self.reference)
+        owned_physical_rim(q,self.layout,self.config.periodic_axes,value=value)
+        self._incident_pml_rim(q)
+        return q
 
     def _farfield_aux(self,aux):
         from .pml_compact import is_compact
@@ -405,13 +562,72 @@ class DistributedSolver3D(Solver3D):
         return None if aux is None else owned_physical_rim(aux,self.layout,self.config.periodic_axes)
 
     def _validate_coupled(self,q,aux):
-        valid=self._local_valid(q)
-        valid=valid&((aux is not None)==(self.pml_coefficients is not None))
+        wall=getattr(self,'ib',None)
+        pending=getattr(wall,'_pending_stage_verdict',None) is not None
+        proof=getattr(wall,'_flow_proof',None) if pending else None
+        certificate=proof.result(q) if proof is not None else None
+        if certificate is None:
+            owner = getattr(self, "_validated_owner", None)
+            valid = self._local_valid(q) if owner is None else owner.local(q, self._local_valid)
+        else:
+            valid = certificate
+        aux_valid=(aux is not None)==(self.pml_coefficients is not None)
         if aux is not None:
             from .pml_compact import aux_isfinite_all
-            valid=valid&(tuple(aux.shape)==(3,*q.shape))&aux_isfinite_all(aux,getattr(self,'_aux_finite',None))
-        if not bool(self._reduce(valid.to(dtype=torch.int32),dist.ReduceOp.MIN)):
+            check=getattr(self,'_stage_aux_check',None)
+            finite=check.take(aux) if check is not None else None
+            if finite is None:finite=aux_isfinite_all(aux,getattr(self,'_aux_finite',None))
+            aux_valid=aux_valid&(tuple(aux.shape)==(3,*q.shape))&finite
+        valid=valid&aux_valid
+        face_check = getattr(self, "_reference_verdict", None)
+        batch=getattr(self,'_consecutive_cfl',None)
+        cfl=batch.local(self,q) if batch is not None else None
+        following=[]
+        if pending:
+            ahead = getattr(wall, "_rhs_lookahead", None)
+            if (getattr(ahead, "during_validation", False) and getattr(wall,"_stage_loads",None) is None
+                    and wall._mixed_collective is None and wall._pending_stage_verdict[3] is None
+                    and (wall.stage_scalar_observer is None or getattr(wall.stage_scalar_observer,"reads_only_stage_scalars",False))):
+                try:
+                    ok=wall.finish_stage_validation(valid,provisional=certificate is not None,
+                                                    kickoff=lambda:ahead.after_projection(q))
+                except BaseException:
+                    ahead.clear()
+                    raise
+                if not ok:
+                    ahead.clear()
+            elif cfl is not None and wall._stage_loads is None and wall._mixed_collective is None:
+                ok=wall.finish_stage_validation(valid,provisional=certificate is not None,
+                                                following_cfl=(cfl,following))
+            elif face_check is not None and wall._stage_loads is None and wall._mixed_collective is None:
+                ok=wall.finish_stage_validation(valid,provisional=certificate is not None,reference_faces=(face_check,q))
+            else:
+                ok=wall.finish_stage_validation(valid,provisional=certificate is not None)
+            if not ok and wall._retry_flow_verdict:
+                # The conservative bounds only prove admissibility. A weak
+                # certificate or a repaired pre-wall cell is decided exactly
+                # on the final post-rim flow using the original global check.
+                if proof is not None:
+                    proof.fallbacks+=1
+                exact=(self._local_valid(q)&aux_valid).to(dtype=torch.int32)
+                ok=bool(self._reduce(exact,dist.ReduceOp.MIN))
+        elif cfl is not None:
+            packet=torch.cat((valid.logical_not().to(cfl.dtype).reshape(1),cfl))
+            reduced=self._reduce(packet,dist.ReduceOp.MAX)
+            ok=not bool(reduced[0])
+            following.append(reduced[1:])
+        elif face_check is not None:
+            mask = face_check.control_mask(q, maximum=False)
+            packet = torch.cat((valid.reshape(1).int(), mask))
+            verdict = self._reduce(packet,dist.ReduceOp.MIN).tolist()
+            ok = bool(verdict[0])
+            if ok:
+                face_check.remember(q,verdict[1:])
+        else:
+            ok=bool(self._reduce(valid.to(dtype=torch.int32),dist.ReduceOp.MIN))
+        if not ok:
             raise FloatingPointError('Distributed conservative/PML state is invalid; no rank advanced')
+        if following:batch.remember(self,q,following[0])
 
     def _validate(self,q):
         valid=self._local_valid(q).to(dtype=torch.int32)
@@ -420,7 +636,7 @@ class DistributedSolver3D(Solver3D):
 
     def _cfl_components(self,q):
         c=self.config;rho,u,p=primitive(q,c.gamma);sound=(c.gamma*p/rho).sqrt()
-        terms=[((u[i].abs()+sound)/h).max() for i,h in enumerate(c.spacing)]
+        terms=[((u[i].abs()+sound)/h).max() for i,h in enumerate(self._cfl_spacing)]
         terms.append((viscosity(c.gamma*p/rho,c)/rho).max() if c.ns_flag else rho.new_zeros(()))
         return torch.stack(terms)
 
@@ -430,10 +646,22 @@ class DistributedSolver3D(Solver3D):
         rate=float(rates[:3].sum())+self._sponge_max
         if c.ns_flag:
             factor=diffusion_rate_factor(c)
-            rate+=factor*float(rates[3])*max(4/3,c.gamma/c.prandtl)*sum(1/h**2 for h in c.spacing)
+            diffusivity=float(rates[3])
+            if getattr(c,'les_model','none')!='none':
+                # LES: (mu + mu_t) / rho from the velocity gradient on fresh halos (collective), owned planes only,
+                # re-evaluated every les_dt_interval steps (every rank has the same iteration: lockstep collectives).
+                cached=getattr(self,'_les_dt_cache',None)
+                if cached is None or abs(self.state.iteration-cached[0])>=int(getattr(c,'les_dt_interval',1)):
+                    from .sgs import effective_diffusivity
+                    padded=self.refresh_halos()
+                    local=effective_diffusivity(padded,self.local_config)[self.layout.owned_slice].max()
+                    cached=(self.state.iteration,float(self._reduce(local.reshape(1),dist.ReduceOp.MAX)))
+                    self._les_dt_cache=cached
+                diffusivity=max(diffusivity,cached[1])
+            rate+=factor*diffusivity*max(4/3,c.gamma/c.prandtl)*sum(1/h**2 for h in self._cfl_spacing)
         if self.ib is not None and hasattr(self.ib,'maximum_wall_speed'):
             speed=torch.tensor(float(self.ib.maximum_wall_speed(self.state.time)),device=self.state.q.device,dtype=torch.float64)
-            rate+=float(self._reduce(speed,dist.ReduceOp.MAX))/min(c.spacing)
+            rate+=float(self._reduce(speed,dist.ReduceOp.MAX))/min(self._cfl_spacing)
         dt=c.cfl/rate
         return min(dt,c.dt_max) if c.dt_max is not None else dt
 
@@ -457,10 +685,11 @@ class DistributedSolver3D(Solver3D):
             'pressure_perturbation_linf':float(maxima[1]),'ib':self.last_ib}
         if self.pml_coefficients is not None:
             from .pml_compact import aux_abs_max
+            from .pml import transported_axes
             maximum=self._reduce(aux_abs_max(s.pml_aux),dist.ReduceOp.MAX)
             result['pml']={**self.pml_coefficients.metadata,
                 'auxiliary_maximum_absolute_value':float(maximum),
-                'auxiliary_halo_exchange':False}
+                'auxiliary_halo_exchange':self.world_size>1 and 2 in transported_axes(self.config)}
         return result
 
     def sample_pressure(self,points,perturbation=True):

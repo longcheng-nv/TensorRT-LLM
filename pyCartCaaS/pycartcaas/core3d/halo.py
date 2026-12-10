@@ -67,11 +67,24 @@ class SlabLayout:
 
 
 def _halo_mode():
-    """Halo transport: 'packed2' (default), 'packed1' or 'component' (environment PCC_HALO_MODE)."""
+    """Halo transport: 'packed2' (default, original), 'packed1' or 'component' (PCC_HALO_MODE)."""
     import os
     mode=os.environ.get('PCC_HALO_MODE','packed2')
     if mode not in ('packed2','packed1','component'):raise ValueError('PCC_HALO_MODE must be packed2, packed1 or component')
     return mode
+
+
+def _copy_owned(out,owned_slice,q):
+    """out[:,owned_slice] = q.  PCC_HALO_OWNED_COPY=components: five contiguous per-component copies
+    (cudaMemcpyAsync each) instead of one strided copy of the (5,n,ny,nx) view, which TensorIterator
+    splits into element-wise kernels once the padded buffer exceeds 32-bit indexing.  Same bytes."""
+    import os
+    mode=os.environ.get('PCC_HALO_OWNED_COPY','strided')
+    if mode not in ('strided','components'):raise ValueError('PCC_HALO_OWNED_COPY must be strided or components')
+    target=out[:,owned_slice]
+    if mode=='components' and q.is_contiguous() and all(target[c].is_contiguous() for c in range(q.shape[0])):
+        for c in range(q.shape[0]):target[c].copy_(q[c])
+    else:target.copy_(q)
 
 
 def _global_peer(group,rank):
@@ -210,13 +223,13 @@ class HaloWorkspace:
         try:
             mode=_halo_mode()
             if l.world_size==1:
-                self.out[:,l.owned_slice].copy_(q)
+                _copy_owned(self.out,l.owned_slice,q)
                 self.out[:,:g].copy_(q[:,-g:] if periodic else reference)
                 self.out[:,-g:].copy_(q[:,:g] if periodic else reference)
             elif mode=='packed2':
-                # Default transport ('packed2'): owned copy, then two ordered rounds, each one NCCL group
-                # of a packed (5,g,ny,nx) face.
-                self.out[:,l.owned_slice].copy_(q)
+                # Original transport: owned copy, then two ordered rounds, each one NCCL group of a
+                # packed (5,g,ny,nx) face (measured fastest on 8x H100 PCIe: 32 ms per exchange).
+                _copy_owned(self.out,l.owned_slice,q)
                 previous=(l.rank-1)%l.world_size if periodic or l.rank>0 else None
                 following=(l.rank+1)%l.world_size if periodic or l.rank+1<l.world_size else None
                 for index,(send_peer,recv_peer,source,target) in enumerate((
@@ -239,7 +252,7 @@ class HaloWorkspace:
                 following=(l.rank+1)%l.world_size if periodic or l.rank+1<l.world_size else None
                 # Opt-in transports (PCC_HALO_MODE): one NCCL group per exchange posted before the
                 # owned copy, with packed faces ('packed1') or per-component zero-staging messages
-                # ('component', five messages per face). Posting order keeps FIFO
+                # ('component', 3x slower than packed2 on 8x H100 PCIe). Posting order keeps FIFO
                 # matching when the two neighbours are the same peer (two-rank periodic).
                 operations=[]
                 for index,(send_peer,recv_peer,source,target) in enumerate((
@@ -265,7 +278,7 @@ class HaloWorkspace:
                             self.sends[index].copy_(q[:,source])
                             operations.append(dist.P2POp(dist.isend,self.sends[index],peer,group))
                 if operations:handle.requests.extend(dist.batch_isend_irecv(operations))
-                self.out[:,l.owned_slice].copy_(q)
+                _copy_owned(self.out,l.owned_slice,q)
             if stream is not None:
                 if self._ready_event is None:self._ready_event=torch.cuda.Event(enable_timing=False)
                 self._ready_event.record(stream)
@@ -306,7 +319,7 @@ def finish_halo_exchange(handle):return handle.finish()
 
 
 def exchange_halos(q,layout,*,periodic=False,reference=None,group=None,out=None,workspace=None):
-    """Completed exchange (begin_halo_exchange, then finish), optionally reusing its buffers."""
+    """Backward-compatible completed exchange, optionally reusing its buffers."""
     return begin_halo_exchange(q,layout,periodic=periodic,reference=reference,
         group=group,out=out,workspace=workspace).finish()
 
@@ -316,8 +329,8 @@ def exchange_face_planes(q,layout,width,*,periodic=False,reference=None,group=No
 
     This rank sends its first/last ``width`` owned planes (one packed message per face; posting
     order as in HaloWorkspace.begin); a physical z face takes ``reference``. With the default
-    'packed2' transport the two directions are two ordered NCCL groups rather than one group
-    carrying both directions; 'packed1'/'component' post one group.
+    'packed2' transport the two directions are two ordered NCCL groups (one group carrying both
+    directions is 2.5-3x slower on 8x H100 PCIe); 'packed1'/'component' post one group.
     No padded copy of the owned state is made. Returns (lower, upper) after a stream-ordered wait.
     """
     l=layout;g=int(width)
@@ -340,7 +353,7 @@ def exchange_face_planes(q,layout,width,*,periodic=False,reference=None,group=No
             operations.append(dist.P2POp(dist.irecv,target,_global_peer(group,recv_peer),group))
         else:target.copy_(reference.expand(shape))
         if send_peer is not None:
-            # One packed message per face (one message instead of five per-component messages).
+            # One packed message per face: per-component messages are ~3x slower over PCIe NCCL.
             packed=q[:,source].contiguous();staging.append(packed)
             operations.append(dist.P2POp(dist.isend,packed,_global_peer(group,send_peer),group))
         if rounds and operations:
@@ -404,16 +417,18 @@ def owned_physical_rim(field,layout,periodic_axes=(),*,value=0.,width=3):
     """
     if tuple(field.shape[-3:])!=(layout.local_nz,layout.ny,layout.nx):
         raise ValueError('Physical-rim closure requires owned spatial cells')
+    def assign(index):
+        field[index]=value[index] if getattr(value,'shape',())==field.shape else value
     for axis,name in ((-1,'x'),(-2,'y')):
         if name in periodic_axes:continue
-        sl=[slice(None)]*field.ndim;sl[axis]=slice(0,width);field[tuple(sl)]=value
-        sl[axis]=slice(-width,None);field[tuple(sl)]=value
+        sl=[slice(None)]*field.ndim;sl[axis]=slice(0,width);assign(tuple(sl))
+        sl[axis]=slice(-width,None);assign(tuple(sl))
     if 'z' not in periodic_axes:
         if layout.z_start<width:
-            field[..., :min(width-layout.z_start,layout.local_nz),:,:]=value
+            assign((Ellipsis,slice(0,min(width-layout.z_start,layout.local_nz)),slice(None),slice(None)))
         if layout.z_stop>layout.global_nz-width:
             first=max(0,layout.global_nz-width-layout.z_start)
-            field[...,first:,:,:]=value
+            assign((Ellipsis,slice(first,None),slice(None),slice(None)))
     return field
 
 
