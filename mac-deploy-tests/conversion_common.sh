@@ -1,8 +1,8 @@
 # Shared settings for the single-checkpoint 1214 conversion scripts (zsh).
-REPO=/Users/loncheng/Models/DeepInfer-Mac
+REPO=$HOME/Models/DeepInfer-Mac
 PY="$REPO/.venv/bin/python"
-MODEL="${DSV41_MODEL:-/Users/loncheng/Models/dsv41-mac}"
-LOGS="${DSV41_CONVERT_DIR:-/Users/loncheng/Models/logs/1214}"
+MODEL="${DSV41_MODEL:-$HOME/Models/dsv41-mac}"
+LOGS="${DSV41_CONVERT_DIR:-$HOME/Models/logs/1214}"
 MODEL=${MODEL:A}
 LOGS=${LOGS:A}
 LOG="$LOGS/convert-full.log"

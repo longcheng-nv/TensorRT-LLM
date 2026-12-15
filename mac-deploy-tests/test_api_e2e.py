@@ -38,7 +38,7 @@ TIMEOUT = float(os.environ.get("DSV41_TIMEOUT", "3600"))
 MAXTOK = int(os.environ.get("DSV41_MAX_TOKENS", "48"))
 SKIP_SLOW = os.environ.get("DSV41_SKIP_SLOW") == "1"
 RESULTS = Path(os.environ.get("DSV41_API_RESULTS", Path(__file__).with_name("results-1214.jsonl")))
-REF = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser().parent
+REF = Path(os.environ.get("DSV41_REF", os.path.expanduser("~/Models/DeepSeek-V4.1-Flash-1214-ref/inference"))).expanduser().parent
 NO_THINK = {"thinking": {"type": "disabled"}}
 
 

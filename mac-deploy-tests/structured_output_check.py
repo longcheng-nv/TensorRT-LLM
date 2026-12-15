@@ -3,8 +3,8 @@ engine's Python API: regex, JSON-schema and EBNF constraints on adversarial prom
 free-form text, at temperature 0. The grammar must win, the final token must be EOS (finish 'stop').
 
 Run from anywhere:
-  env -u HTTP_PROXY -u HTTPS_PROXY /Users/loncheng/Models/DeepInfer-Mac/.venv/bin/python \
-      /Users/loncheng/Models/dsv41-mac-tests/structured_output_check.py [--cache-gb 10] [--thinking]
+  env -u HTTP_PROXY -u HTTPS_PROXY ~/Models/DeepInfer-Mac/.venv/bin/python \
+      ~/Models/dsv41-mac-tests/structured_output_check.py [--cache-gb 10] [--thinking]
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import re
 import sys
 import time
 
-sys.path.insert(0, "/Users/loncheng/Models/DeepInfer-Mac")
+sys.path.insert(0, os.path.expanduser("~/Models/DeepInfer-Mac"))
 from deepinfer_mac import LLM, SamplingParams  # noqa: E402
 from deepinfer_mac.engine import EOS_ID  # noqa: E402
 
@@ -52,7 +52,7 @@ def check(kind: str, schema: str, text: str) -> tuple[bool, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac"))
+    ap.add_argument("--model", default=os.environ.get("DSV41_MODEL", os.path.expanduser("~/Models/dsv41-mac")))
     ap.add_argument("--cache-gb", type=float, default=10.0)
     ap.add_argument("--thinking", action="store_true", help="also run each case in thinking mode (grammar triggers after </think>)")
     a = ap.parse_args()

@@ -7,7 +7,7 @@ expected answers on the exact official regression inputs (text + 1/3/5-image pro
 per-token logprobs are finite with decode_ppl in a plausible O(1-5) band.
 
 Run from the DeepInfer-Mac repo root:
-  env -u HTTP_PROXY -u HTTPS_PROXY .venv/bin/python /Users/loncheng/Models/dsv41-mac-tests/offline_prompts_check.py [--cache-gb 10] [--text-only]
+  env -u HTTP_PROXY -u HTTPS_PROXY .venv/bin/python ~/Models/dsv41-mac-tests/offline_prompts_check.py [--cache-gb 10] [--text-only]
 """
 from __future__ import annotations
 
@@ -19,13 +19,13 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/Users/loncheng/Models/DeepInfer-Mac")
+sys.path.insert(0, os.path.expanduser("~/Models/DeepInfer-Mac"))
 from deepinfer_mac import LLM, SamplingParams  # noqa: E402
 from deepinfer_mac.engine import EOS_ID  # noqa: E402
 
 IMG = "<｜deepseek_image｜>"
-IMAGES = Path("/Users/loncheng/Models/DeepInfer/examples/images")
-REF_IMAGES = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser() / "examples/images"
+IMAGES = Path(os.path.expanduser("~/Models/DeepInfer/examples/images"))
+REF_IMAGES = Path(os.environ.get("DSV41_REF", os.path.expanduser("~/Models/DeepSeek-V4.1-Flash-1214-ref/inference"))).expanduser() / "examples/images"
 
 # (prompt, images, expected substring in the answer) -- verbatim from DeepInfer examples/_prompts.py
 TEST_DATA = [
@@ -58,7 +58,7 @@ def find_image(name: str) -> str | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac"))
+    ap.add_argument("--model", default=os.environ.get("DSV41_MODEL", os.path.expanduser("~/Models/dsv41-mac")))
     ap.add_argument("--cache-gb", type=float, default=10.0)
     ap.add_argument("--text-only", action="store_true")
     ap.add_argument("--max-tokens", type=int, default=32, help="official uses 128; answers are short, keep SSD time bounded")

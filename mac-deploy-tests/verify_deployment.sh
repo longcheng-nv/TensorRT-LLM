@@ -5,7 +5,7 @@
 set -u
 TESTS=${0:A:h}
 source "$TESTS/validation_common.sh" || exit 1
-LOGS="${DSV41_VERIFY_DIR:-/Users/loncheng/Models/logs/1214/verify}"
+LOGS="${DSV41_VERIFY_DIR:-$HOME/Models/logs/1214/verify}"
 CACHE_GB=${CACHE_GB:-10}
 validate_cache_size || exit 2
 mkdir -p "$LOGS" || exit 1

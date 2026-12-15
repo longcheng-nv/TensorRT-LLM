@@ -1,14 +1,14 @@
 #!/bin/zsh
 # Compare DeepInfer-Mac's runtime (weights-unchanged) speed knobs at one expert-cache size.
 # For each setting: `bench` (2 rounds; round 2 = warm cache) + two greedy CLI probes for correctness.
-#   CACHE_GB=9 /Users/loncheng/Models/dsv41-mac-tests/tune_runtime_knobs.sh
+#   CACHE_GB=9 $HOME/Models/dsv41-mac-tests/tune_runtime_knobs.sh
 set -u
 TESTS=${0:A:h}
 source "$TESTS/validation_common.sh" || exit 1
 CACHE_GB=${CACHE_GB:-9}
 validate_cache_size || exit 2
 require_complete_model || exit 1
-LOGS="${DSV41_VERIFY_DIR:-/Users/loncheng/Models/logs/1214}/tune"
+LOGS="${DSV41_VERIFY_DIR:-$HOME/Models/logs/1214}/tune"
 mkdir -p "$LOGS" || exit 1
 OUT=$LOGS/results.tsv; printf 'setting\tround2_decode_tok_s\tround2_hit_rate\tround2_GB_per_32tok\tprefill_tok_s\tprobe_391\tprobe_beijing\n' > "$OUT"
 typeset -A SETTINGS

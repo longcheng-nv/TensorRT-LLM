@@ -34,7 +34,7 @@ Per layout:
 
 Exit status 0 = all gates pass, 1 = a gate failed (the table says which path / layout).
 
-    /Users/loncheng/Models/DeepInfer-Mac/.venv/bin/python /Users/loncheng/Models/dsv41-mac-tests/gate_quant_layouts.py
+    ~/Models/DeepInfer-Mac/.venv/bin/python ~/Models/dsv41-mac-tests/gate_quant_layouts.py
     ... [--experts 8] [--tokens 16] [--layouts 3,3,3 2,2,3 4,4,4] [--no-control] [--dspark] [--keep] [--seed 0]
 """
 from __future__ import annotations
@@ -51,7 +51,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO = "/Users/loncheng/Models/DeepInfer-Mac"
+REPO = os.path.expanduser("~/Models/DeepInfer-Mac")
 sys.path.insert(0, REPO)
 
 import mlx.core as mx  # noqa: E402
@@ -64,7 +64,7 @@ from deepinfer_mac.model import ops  # noqa: E402
 from deepinfer_mac.store import ExpertStore  # noqa: E402
 
 SCRATCH = Path(tempfile.mkdtemp(prefix="dsv41-quant-1214-"))
-REF_CONFIG = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser() / "config.json"
+REF_CONFIG = Path(os.environ.get("DSV41_REF", os.path.expanduser("~/Models/DeepSeek-V4.1-Flash-1214-ref/inference"))).expanduser() / "config.json"
 
 GATE_COS = 0.9999  # production path vs. dequantized reference of the same bytes
 # quantization damage floors (cos of the routed-expert output vs. the fp4-exact original weights),

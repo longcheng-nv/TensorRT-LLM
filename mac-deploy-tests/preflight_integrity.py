@@ -11,16 +11,17 @@ from __future__ import annotations
 
 import json
 import struct
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-sys.path.insert(0, "/Users/loncheng/Models/DeepInfer-Mac")
+sys.path.insert(0, os.path.expanduser("~/Models/DeepInfer-Mac"))
 from deepinfer_mac.convert import hf  # noqa: E402
 
-INDEX = "/Users/loncheng/Models/DeepInfer-Mac/deepinfer_mac/convert/tensor_index.json"
+INDEX = os.path.expanduser("~/Models/DeepInfer-Mac/deepinfer_mac/convert/tensor_index.json")
 
 
 def session() -> requests.Session:

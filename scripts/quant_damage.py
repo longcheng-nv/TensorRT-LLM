@@ -15,7 +15,7 @@ from deepinfer_mac.model.engram import NgramHasher
 from deepinfer_mac.weights import DiskWeights
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 6
-root = Path(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac")).expanduser()
+root = Path(os.environ.get("DSV41_MODEL", os.path.expanduser("~/Models/dsv41-mac"))).expanduser()
 cfg = json.loads((root / "inference_config.json").read_text())
 INDEX = json.loads((Path(__file__).resolve().parent.parent / "deepinfer_mac/convert/tensor_index.json").read_text())
 

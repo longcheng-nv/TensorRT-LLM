@@ -14,8 +14,8 @@ Exit status 0 only if H1-H4 PASS (with the documented, asserted exceptions in H4
 
 Use the standalone oracle venv. Transformers 5 currently changes the Llama tokenizer's
 pre-tokenizer, so load the official reference using transformers 4.50.0:
-    uv venv --python 3.12 /Users/loncheng/Models/dsv41-mac-tests/.venv
-    uv pip install --python /Users/loncheng/Models/dsv41-mac-tests/.venv/bin/python \
+    uv venv --python 3.12 ~/Models/dsv41-mac-tests/.venv
+    uv pip install --python ~/Models/dsv41-mac-tests/.venv/bin/python \
         transformers==4.50.0 tokenizers==0.21.4 huggingface_hub==0.36.2 safetensors==0.8.0 \
         torch==2.13.0 einops numpy psutil pyzmq posix_ipc orjson pillow
 Set ORACLE_GATE_OFFICIAL_PYTHON to use another Python executable.
@@ -36,11 +36,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULTS = {
-    "official_repo": "/Users/loncheng/Models/DeepInfer",
-    "mac_repo": "/Users/loncheng/Models/DeepInfer-Mac",
-    "ref": str(Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser().parent),
-    "official_python": "/Users/loncheng/Models/dsv41-mac-tests/.venv/bin/python",
-    "mac_python": "/Users/loncheng/Models/DeepInfer-Mac/.venv/bin/python",
+    "official_repo": os.path.expanduser("~/Models/DeepInfer"),
+    "mac_repo": os.path.expanduser("~/Models/DeepInfer-Mac"),
+    "ref": str(Path(os.environ.get("DSV41_REF", os.path.expanduser("~/Models/DeepSeek-V4.1-Flash-1214-ref/inference"))).expanduser().parent),
+    "official_python": os.path.expanduser("~/Models/dsv41-mac-tests/.venv/bin/python"),
+    "mac_python": os.path.expanduser("~/Models/DeepInfer-Mac/.venv/bin/python"),
 }
 REASONING_EFFORT = "high"
 IMAGE_MARKERS = ("<｜deepseek_image｜>", "<image>")  # spellings used by examples/_prompts.py offline prompts

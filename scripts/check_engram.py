@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mlx.core as mx
 from deepinfer_mac.model.engram import RemoteEngramTable, SSDEngramTable
 
-root = Path(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac")).expanduser()
+root = Path(os.environ.get("DSV41_MODEL", os.path.expanduser("~/Models/dsv41-mac"))).expanduser()
 lay = json.loads((root / "layout.json").read_text())["engram"]
 cfg = json.loads((root / "inference_config.json").read_text())
 local = SSDEngramTable(root, cfg["engram_layer_ids"], dim=lay["dim"], bits=lay["bits"], group=lay.get("group", 64))

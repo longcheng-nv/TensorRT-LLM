@@ -9,7 +9,7 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, "/Users/loncheng/Models/DeepInfer-Mac")
+sys.path.insert(0, os.path.expanduser("~/Models/DeepInfer-Mac"))
 
 from deepinfer_mac import LLM  # noqa: E402
 from deepinfer_mac.model import model as M  # noqa: E402
@@ -25,7 +25,7 @@ def main():
     M.MoE.SPEC_K = 0
     if a.fixed:
         M.MoE.FIXED_EXPERTS = list(range(6))
-    llm = LLM(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac"), expert_cache_gb=a.cache_gb)
+    llm = LLM(os.environ.get("DSV41_MODEL", os.path.expanduser("~/Models/dsv41-mac")), expert_cache_gb=a.cache_gb)
     ids, _ = llm.chat_prompt([{"role": "user", "content": a.prompt}])
     M.Transformer.MK = False
     M.MoE.MK = M.Attention.MK = False

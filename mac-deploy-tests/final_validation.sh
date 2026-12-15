@@ -4,7 +4,7 @@
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 source "$TESTS/validation_common.sh"
-OUT="${DSV41_FINAL_DIR:-/Users/loncheng/Models/logs/1214/final}"
+OUT="${DSV41_FINAL_DIR:-$HOME/Models/logs/1214/final}"
 CACHE_GB="${CACHE_GB:-16}"
 MODE=${1:-all}
 case "$MODE" in tps|e2e|all) ;; *) echo "Expected tps, e2e, or all" >&2; exit 2 ;; esac

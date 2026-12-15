@@ -9,12 +9,12 @@
 # - appends one JSON line to logs/opt/journal/iterations.jsonl and a markdown row to journal.md
 set -u
 setopt shwordsplit
-REPO=/Users/loncheng/Models/DeepInfer-Mac; PY=$REPO/.venv/bin/python; MODEL="${DSV41_MODEL:-/Users/loncheng/Models/dsv41-mac}"
-J=/Users/loncheng/Models/logs/opt/journal; mkdir -p "$J"
+REPO=$HOME/Models/DeepInfer-Mac; PY=$REPO/.venv/bin/python; MODEL="${DSV41_MODEL:-$HOME/Models/dsv41-mac}"
+J=$HOME/Models/logs/opt/journal; mkdir -p "$J"
 SPEC_K=${SPEC_K:-4}; DESC="${1:-"(no description)"} [cache 16, SPEC_K $SPEC_K]"
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
 export PYTHONDONTWRITEBYTECODE=1 DSV41_MODEL="$MODEL"
-export DSV41_REF="${DSV41_REF:-/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference}"
+export DSV41_REF="${DSV41_REF:-$HOME/Models/DeepSeek-V4.1-Flash-1214-ref/inference}"
 export DSV41_TOKENIZER="${DSV41_TOKENIZER:-${DSV41_REF%/}/../tokenizer.json}"
 cd "$REPO"
 "$PY" -m deepinfer_mac doctor --model "$MODEL" | grep -q "conversion: complete" || exit 1
@@ -58,7 +58,7 @@ rec = {"iter": int(n), "sha": sha, "desc": desc, "ts": time.strftime("%F %T"), "
        "GB_per_token": float(gb or 0), "ssd_wait_ms": float(sw or 0),
        "isl1024_prefill_s": float(pf or 0), "isl1024_decode_tok_s": float(dtk or 0), "isl1024_hit_rate": float(bhr or 0),
        "parity_tests_rc": int(par), "parity_tests": par_line.strip(), "probe_391": probe}
-J = "/Users/loncheng/Models/logs/opt/journal"
+J = __import__("os").path.expanduser("~/Models/logs/opt/journal")
 json.dump(rec, open(f"{J}/iter-{n}.json", "w"), indent=1)
 open(f"{J}/iterations.jsonl", "a").write(json.dumps(rec, ensure_ascii=False) + "\n")
 md = f"{J}/journal.md"

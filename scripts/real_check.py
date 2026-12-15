@@ -23,8 +23,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-ROOT = Path(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac")).expanduser()
-REF = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser()
+ROOT = Path(os.environ.get("DSV41_MODEL", os.path.expanduser("~/Models/dsv41-mac"))).expanduser()
+REF = Path(os.environ.get("DSV41_REF", os.path.expanduser("~/Models/DeepSeek-V4.1-Flash-1214-ref/inference"))).expanduser()
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "tests"), str(REF)]
 

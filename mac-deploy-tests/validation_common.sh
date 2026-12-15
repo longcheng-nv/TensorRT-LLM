@@ -1,9 +1,9 @@
 # Shared by the local Bash and zsh validation drivers.
-REPO=/Users/loncheng/Models/DeepInfer-Mac
+REPO=$HOME/Models/DeepInfer-Mac
 PY="$REPO/.venv/bin/python"
-MODEL="${DSV41_MODEL:-/Users/loncheng/Models/dsv41-mac}"
+MODEL="${DSV41_MODEL:-$HOME/Models/dsv41-mac}"
 export DSV41_MODEL="$MODEL"
-export DSV41_REF="${DSV41_REF:-/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference}"
+export DSV41_REF="${DSV41_REF:-$HOME/Models/DeepSeek-V4.1-Flash-1214-ref/inference}"
 export DSV41_TOKENIZER="${DSV41_TOKENIZER:-${DSV41_REF%/}/../tokenizer.json}"
 export DSV41_API_MODEL=deepseek-flash PYTHONDONTWRITEBYTECODE=1
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy DEEPINFER_KV_DIR
