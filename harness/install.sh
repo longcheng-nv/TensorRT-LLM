@@ -9,7 +9,7 @@
 # (the model conversion resumes where it stopped). Layout under $DSV41_ROOT (default ~/Models):
 #   DeepInfer-Mac/   engine + harness code (branch deepinfer-mac-dsv41-flash)   .venv/ inside
 #   dsv41-mac/       converted model (~338 GB, streamed + converted from the official FP8 weights)
-#   dsh/venv/        official DeepSeek Harness SDK (bundled macOS runtime, no Node.js)
+#   dsh/venv/        DeepSeek Harness SDK from source + official CLI (private Node runtime)
 #   dsh/home/        harness sessions        ~/.local/bin/dsv41 -> DeepInfer-Mac/harness/dsv41
 #   dsh/tools-venv/  web search + login-capable browser tools (MCP; uses the installed Google Chrome)
 #
@@ -32,7 +32,7 @@ ENGINE="$ROOT/DeepInfer-Mac"
 MODEL="$ROOT/dsv41-mac"
 DSH_ROOT="$ROOT/dsh"
 LOGS="$ROOT/logs"
-DSH_SDK="deepseek-harness-sdk==0.2.2rc2"
+DSH_VERSION="0.3.0-rc.2"
 
 step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ok()   { printf '    \033[32m✓\033[0m %s\n' "$*"; }
@@ -95,15 +95,14 @@ else
 fi
 
 # ------------------------------------------------------------------------------ 5. harness env + command
-step "5/7 DeepSeek Harness（${DSH_SDK}）→ ${DSH_ROOT}/venv"
+step "5/7 DeepSeek Harness（${DSH_VERSION}）→ ${DSH_ROOT}/venv"
 mkdir -p "$DSH_ROOT/home"
 dshv() { DSH_HOME="$DSH_ROOT/home" "$DSH_ROOT/venv/bin/dsh" --version 2>/dev/null; }   # needs an explicit home
-if dshv >/dev/null; then
+if [ "$(dshv || true)" = "$DSH_VERSION" ]; then
   ok "已就绪（dsh $(dshv)）"
 else
-  [ -x "$DSH_ROOT/venv/bin/python" ] || direct uv venv --python 3.12 "$DSH_ROOT/venv"
-  direct uv pip install --python "$DSH_ROOT/venv/bin/python" --prerelease=allow "$DSH_SDK" -c "$HARNESS/constraints-dsh.txt"
-  dshv >/dev/null || die "DeepSeek Harness 安装失败"
+  direct bash "$HARNESS/install_dsh.sh" "$DSH_ROOT/venv"
+  [ "$(dshv || true)" = "$DSH_VERSION" ] || die "DeepSeek Harness 安装失败"
   ok "已安装（dsh $(dshv)）"
 fi
 # web search + login-capable browser for the agent (MCP servers in harness/dsv41_tools.py)

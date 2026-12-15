@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 2. **装 uv。**
 3. **代码：** 克隆本分支到 `DeepInfer-Mac`。
 4. **引擎环境：** 版本按 `harness/constraints-engine.txt` 锁定。
-5. **DeepSeek Harness 环境：** 版本按 `constraints-dsh.txt` 锁定，然后链接 `~/.local/bin/dsv41`。
+5. **DeepSeek Harness 环境：** 使用 `install_dsh.sh` 安装 0.3.0-rc.2，Python 与 npm 依赖分别记录在 `constraints-dsh.txt`、`dsh-runtime/package-lock.json`，然后链接 `~/.local/bin/dsv41`。
 6. **转换模型：** 从 Hugging Face 流式读取官方 FP8 权重（约 510 GB，不落盘），写出约 338 GB，按 20–35 MB/s 的网络约需 5–8 小时。要求接电源、不在 iPhone 热点上，默认绕过 shell 代理。
 7. **验收：** `dsv41 test --quick`。
 
@@ -184,7 +184,7 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
   - 多轮检查里每步新增 8K token，125K 以下约 96 秒，125K–250K 约 105 秒，只慢约 10%；压缩次数不到 128K 窗口的一半。
   - 更大的窗口每步更慢（1M 时新增 8K 约 125 秒，indexer 加速前约 167 秒）；状态丢了要重读几个小时。所以 1M 只建议用在过夜任务和“读一次、问多次”上。
   - 回到 128K：`dsv41 --context 131072`。
-- **会话状态存盘（SSD）。** 服务端把会话状态存在 `~/Models/dsh/kvcache`（`DSV41_KV_DIR`）：
+- **会话状态存盘（SSD）。** 服务端把会话状态存在 `~/Models/dsh/kvcache-1214`（`DSV41_KV_DIR`）：
   - **什么时候存：** 另一段对话替换当前会话时、压缩把很长一段尾巴倒回去之前、服务退出时。
   - **怎么恢复：** 新请求在内存里对不上，就在磁盘上找最长匹配的状态载入，只读入新增的部分。
   - **存储：** 状态很小（每 token 约 3.2 KB，1M 约 3.1 GiB），最多存 20 GB（`DSV41_KV_GB`），按最近使用淘汰。
@@ -214,11 +214,11 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 
 | 位置 | 作用 |
 |---|---|
-| `~/Models/dsh/venv` | 官方 `deepseek-harness-sdk==0.2.2rc2`（自带 macOS arm64 运行时与 `dsh` 命令，不需要 Node.js） |
+| `~/Models/dsh/venv` | 从官方标签构建的 Python SDK、官方 npm CLI `@deepseek-ai/dsh@0.3.0-rc.2` 及私有 Node 24.24.0（macOS arm64） |
 | `~/Models/dsh/home` | 终端 agent 的 `DSH_HOME`：会话（`sessions/<目录>/session-*/`）、附件、profile |
 | `~/Models/dsh/home-web` | `dsv41 web` 的 `DSH_HOME`。必须和终端分开：Web profile 用 zstd 存会话，遇到终端的 `.jsonl` 会话目录会启动失败 |
 | `~/Models/dsh/run` | 模型服务的 pid、模式、日志（`server.log`） |
-| `~/Models/dsh/kvcache` | 会话状态（KV）存盘，按模型配置和解码模式分目录，最多 20 GB |
+| `~/Models/dsh/kvcache-1214` | 会话状态（KV）存盘，按模型配置和解码模式分目录，最多 20 GB。独立于 1017 缓存，旧会话仍可从历史记录重新编码 |
 | `~/Models/dsh/tools-venv` | 联网工具（`dsv41_tools.py` 的 MCP 服务：搜索、浏览器；`mcp`、`playwright` 版本按 `constraints-tools.txt` 锁定） |
 | `~/Models/dsh/browser-profile` | 浏览器工具的专用 Chrome 配置（登录状态保存在这里；删掉这个目录就等于全部退出登录） |
 | `patches/sdk-minimal.local.yml` | 终端 agent 用的 overlay，见下 |
@@ -253,12 +253,14 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 
 ```sh
 cd ~/Models && mkdir -p dsh
-env -u HTTP_PROXY -u HTTPS_PROXY uv venv --python 3.12 dsh/venv
-env -u HTTP_PROXY -u HTTPS_PROXY uv pip install --python dsh/venv/bin/python --prerelease=allow \
-    "deepseek-harness-sdk==0.2.2rc2" -c DeepInfer-Mac/harness/constraints-dsh.txt
+bash DeepInfer-Mac/harness/install_dsh.sh "$PWD/dsh/venv"
 ln -sfn ~/Models/DeepInfer-Mac/harness/dsv41 ~/.local/bin/dsv41
 dsv41 test
 ```
+
+1214 本机使用 [dsh-v0.3.0-rc.2](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)。截至 2026-12-15，PyPI 未提供这版 SDK 和 runtime-bin 的配套 wheel。`install_dsh.sh` 从[对应提交](https://github.com/deepseek-ai/deepseek-harness/tree/3c8592f5417a5cb74e52832ac656260f3a3b58ee/python)读取 Python 源码，保留原版 RPC 客户端，将启动器默认入口指向同版本的 [npm CLI](https://www.npmjs.com/package/@deepseek-ai/dsh/v/0.3.0-rc.2)，本地包版本标为 `0.3.0rc2+local.npm`。Node 只安装在虚拟环境内。脚本用临时目录校验两个 profile，成功后替换虚拟环境，原环境旁存于 `venv.before-<时间>`。会话、浏览器配置、登录状态和用户设置独立保存。
+
+Web 配置保留上游 Computer Use 插件的默认开关，安装脚本不会主动启用插件或授予 macOS 权限。这套安装覆盖本地聊天和 Web UI。需要上游独立二进制的可选 Office 下载与渲染功能不在此次验证范围内。
 
 DeepSeek Harness 还处在开发者预览阶段（官方说明会有不兼容变更，也没有做过安全审计），所以这里固定了版本。升级前先在临时 `DSH_HOME` 里跑一遍 `dsv41 test`。
 

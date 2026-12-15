@@ -14,13 +14,14 @@
   name: '@deepseek-ai/dsh-llm-deepseek-api-key'
   config:
     apiKeyEnv: DEEPSEEK_API_KEY
+    baseURL: !!js process.env.DEEPSEEK_BASE_URL ?? 'http://127.0.0.1:8000'
     defaultContextWindow: !!js Number(process.env.DSV41_CONTEXT ?? 262144)
     maxTokens: !!js Number(process.env.DSV41_MAX_TOKENS ?? 16384)
     reasoningEffort: !!js process.env.DSV41_EFFORT ?? 'low'
     streamIdleTimeoutMs: 172800000
     models:
       - id: deepseek-flash
-        name: DeepSeek-V4.1-Flash (local DeepInfer-Mac)
+        name: DeepSeek-V4.1-Flash-1214 (local DeepInfer-Mac)
         contextWindow: !!js Number(process.env.DSV41_CONTEXT ?? 262144)
         maxTokens: !!js Number(process.env.DSV41_MAX_TOKENS ?? 16384)
         inputModalities: [text, image]
@@ -68,7 +69,7 @@
     enabled: false
 
 # The Minimal agent preset, restated whole (a patch replaces a row's whole config; this is the
-# shipped dsh 0.2.2rc2 preset) for two changes (2026-11-29), the same as in sdk-minimal.local.yml:
+# shipped dsh 0.3.0-rc.2 preset) for two changes, the same as in sdk-minimal.local.yml:
 #  - compaction-basic gets a headroom that fits the local window. Its default (65,536 tokens, for
 #    the 1M-token cloud model) left no budget, so it never compacted.
 #  - the persona line gains the output-cap rule (a tool call cut at the cap is dropped unrun).
@@ -77,7 +78,7 @@
   name: '@deepseek-ai/dsh-agent-preset'
   config:
     id: minimal
-    order: 3
+    order: 4
     plugins:
       - id: persona
         name: '@deepseek-ai/dsh-persona'

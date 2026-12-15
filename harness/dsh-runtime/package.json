@@ -1,0 +1,7 @@
+{
+  "name": "dsv41-local-harness",
+  "private": true,
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.2"
+  }
+}

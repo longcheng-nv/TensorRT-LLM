@@ -1,7 +1,6 @@
-# DeepSeek Harness SDK environment pins (the version the overlays in harness/patches are written for).
+# SDK built from dsh-v0.3.0-rc.2 with its matching npm CLI (see install_dsh.sh).
 annotated-types==0.8.0
-deepseek-harness-runtime-bin==0.2.2rc2
-deepseek-harness-sdk==0.2.2rc2
+deepseek-harness-sdk==0.3.0rc2+local.npm
 pydantic==2.14.4
 pydantic-core==2.50.5
 typing-extensions==4.16.0
