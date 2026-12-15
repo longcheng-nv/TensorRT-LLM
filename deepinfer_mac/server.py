@@ -249,14 +249,11 @@ def create_app(llm: LLM, default_effort: str | None = None) -> FastAPI:
                     pass  # not JSON: the request parser below reports it
             try:
                 req = req_t(raw)
-            except ValueError as e:
-                return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error"}}, status_code=400)
-            model = req.model or "deepseek-flash"
-            conv = req.convert(conversion_options())
-            prompt_ids, sources = encode_conversation(conv.conversation, llm.root, raw_sources=True)
-            try:
+                model = req.model or "deepseek-flash"
+                conv = req.convert(conversion_options())
+                prompt_ids, sources = encode_conversation(conv.conversation, llm.root, raw_sources=True)
                 images = resolve_images(sources)
-            except ImageError as e:
+            except (ValueError, ImageError) as e:
                 return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error"}}, status_code=400)
             sp = sampling_from(conv, len(prompt_ids))
             out = body(protocol, conv, model, prompt_ids, sp, images)

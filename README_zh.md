@@ -5,7 +5,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple">
   <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white">
   <a href="https://github.com/ml-explore/mlx"><img alt="MLX" src="https://img.shields.io/badge/backend-MLX-orange"></a>
-  <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"><img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash-536af5"></a>
+  <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"><img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash-536af5"></a>
   <a href="../../actions/workflows/ci.yml"><img alt="CI" src="../../actions/workflows/ci.yml/badge.svg"></a>
 </p>
 
@@ -22,7 +22,7 @@ DeepInfer-Mac 在一台 Apple Silicon Mac 上运行 **DeepSeek-V4.1-Flash**（75
 
 支持的模型：
 
-- DeepSeek-V4.1-Flash（`deepseek-ai/DeepSeek-V4.1-Flash-1017`）
+- DeepSeek-V4.1-Flash（`deepseek-ai/DeepSeek-V4.1-Flash-1214`）
 
 支持的特性：
 
@@ -105,6 +105,8 @@ uv pip install -e .
 ```
 
 ### 转换权重
+
+从 1017 升级到 1214 时请在空目录中转换。两版的任务编号相同，但权重偏移不同。仅在 `source.json` 一致时续传，推理前运行 `doctor` 确认转换完整。此前的测试数据基于 1017。
 
 转换器直接从 Hugging Face Hub 按区间读取每个张量，在 GPU 上转换后写入最终位置——510 GB 的原始权重从不落盘。
 可随时中断续传；卡住的传输从断点续传，并在 `huggingface.co` 与 `hf-mirror.com` 之间轮换。
@@ -215,7 +217,7 @@ Decode 受 SSD 限制：专家缓存大小是最主要的因素，推测读取�
 - **真实权重**（[`scripts/real_check.py`](scripts/real_check.py)）：真实 checkpoint 的已转换层在真实对话上与参考实现逐层比对——关闭激活舍入时每层余弦 ≥ 0.99997；Engram 哈希 id 完全一致；转换后的 Engram 行与原始行误差 0.64%。
 
 ```bash
-DSV41_REF=/path/to/DeepSeek-V4.1-Flash-1017/inference pytest tests/
+DSV41_REF=/path/to/DeepSeek-V4.1-Flash-1214/inference pytest tests/
 ```
 
 ## 参与贡献

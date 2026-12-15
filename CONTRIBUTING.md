@@ -23,7 +23,7 @@ once:
 
 ```bash
 mkdir -p ref/inference ref/tok
-B=https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/resolve/main
+B=https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522
 for f in model.py kernel.py engram.py vision.py image_processor.py; do curl -sfL $B/inference/$f -o ref/inference/$f; done
 curl -sfL $B/tokenizer.json -o ref/tok/tokenizer.json
 DSV41_REF=ref/inference DSV41_TOKENIZER=ref/tok/tokenizer.json pytest -q tests/

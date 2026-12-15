@@ -9,7 +9,7 @@ import numpy as np
 import requests
 
 ENDPOINT = "https://huggingface.co"
-REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 
 DTYPES = {
     "BF16": np.uint16, "F32": np.float32, "F16": np.float16, "I8": np.uint8,
@@ -100,7 +100,7 @@ ENDPOINTS = ["https://huggingface.co", "https://huggingface.co"]
 # network, so both slots point at Hugging Face. The revision is pinned to the commit whose shard
 # headers were verified against tensor_index.json, so a repo update mid-conversion cannot shift
 # byte offsets under us (the converter has no checksums).
-REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
+REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
 
 
 def url(path: str, repo: str = REPO, endpoint: str = ENDPOINT) -> str:
@@ -117,6 +117,9 @@ def _stream_into(buf: bytearray, path: str, start: int, end: int, endpoint: str)
     """Append bytes [start, end) to buf; raises on a stall, keeping what arrived."""
     r = _session().get(url(path, endpoint=endpoint), headers={"Range": f"bytes={start}-{end - 1}"}, timeout=30, stream=True)
     r.raise_for_status()
+    if r.status_code != 206 or not r.headers.get("Content-Range", "").startswith(f"bytes {start}-{end - 1}/"):
+        r.close()
+        raise IOError(f"unexpected Range response for {path} [{start}, {end})")
     t0, n0 = time.time(), len(buf)
     for chunk in r.iter_content(1 << 20):
         buf += chunk

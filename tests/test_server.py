@@ -87,3 +87,12 @@ def test_default_effort(protocol, body, effort, want):
     req_t, _ = PROTOCOLS[protocol]
     conv = req_t(json.dumps(apply_default_effort(protocol, req, effort)).encode()).convert(conversion_options()).conversation
     assert (conv.thinking_mode, conv.reasoning_effort) == want
+
+
+def test_reserved_image_token_is_bad_request(client):
+    r = client.post("/v1/chat/completions", json={
+        "model": "deepseek-flash", "messages": [{"role": "user", "content": "<｜deepseek_image｜>"}],
+        "max_tokens": 6, "thinking": {"type": "disabled"},
+    })
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["type"] == "invalid_request_error"

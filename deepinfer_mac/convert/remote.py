@@ -9,6 +9,7 @@ killed and restarted at any point.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -31,6 +32,28 @@ EXPERT_CHUNK = 8  # experts per download task (~100-150 MB)
 ENGRAM_CHUNK = 1 << 20  # rows per download task (~264 MB)
 MAX_SPAN = 256 << 20
 MAX_GAP = 1 << 20
+
+
+def source_info() -> dict:
+    digest = hashlib.sha256(INDEX.read_bytes()).hexdigest()
+    if digest != "8bb2ed71e6d8ca21ac2389614906de9b2aacccf2183d0bc7003a45d70e82465a":
+        raise ValueError(f"bad tensor index for {hf.REPO}@{hf.REVISION}: {digest}")
+    return {"repo": hf.REPO, "revision": hf.REVISION, "index_sha256": digest}
+
+
+def check_source(root: Path) -> None:
+    """The 1017 and 1214 task names are identical. Never resume across checkpoints."""
+    manifest = root / "source.json"
+    if not manifest.is_file():
+        raise ValueError(f"{root}: missing source.json, use a new output directory")
+    if json.loads(manifest.read_bytes()) != source_info():
+        raise ValueError(f"{root}: wrong model revision or tensor index, use a new output directory")
+
+
+def atomic_write(path: Path, content: bytes) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(content)
+    tmp.replace(path)
 
 
 # ------------------------------------------------------------------------------ fetching
@@ -135,6 +158,10 @@ def convert_engram_rows(codes: np.ndarray, scale: np.ndarray, group: int = F.ENG
 class Converter:
     def __init__(self, out: Path, workers: int = 4):
         self.out = out
+        if out.exists() and any(out.iterdir()):
+            check_source(out)
+        if workers <= 0:
+            raise ValueError("workers must be positive")
         self.idx = json.load(open(INDEX))
         self.inf = json.loads(self._small("inference/config.json"))
         self.workers = workers
@@ -254,10 +281,14 @@ class Converter:
     def write_meta(self):
         out = self.out
         out.mkdir(parents=True, exist_ok=True)
+        if any(out.iterdir()):
+            check_source(out)
+        else:
+            atomic_write(out / "source.json", json.dumps(source_info(), indent=2).encode())
         for p in ("config.json", "tokenizer.json", "tokenizer_config.json", "inference/config.json", "encoding/encoding.py"):
             dst = out / ("inference_config.json" if p == "inference/config.json" else Path(p).name)
             if not dst.exists():
-                dst.write_bytes(self._small(p))
+                atomic_write(dst, self._small(p))
         experts = {f"L{i:02d}": F.expert_layout_for(i).to_json() for i in range(self.inf["n_layers"])}
         experts |= {f"M{i}": F.expert_layout_for(i, is_mtp=True).to_json() for i in range(self.inf["n_mtp_layers"])}
         prev = json.loads((out / "layout.json").read_text()) if (out / "layout.json").exists() else {}
@@ -276,7 +307,7 @@ class Converter:
             "experts": experts,
             "engram": engram,
         }
-        (out / "layout.json").write_text(json.dumps(layout, indent=1))
+        atomic_write(out / "layout.json", json.dumps(layout, indent=1).encode())
         self.expert_layouts = {k: F.ExpertLayout(v["bits_w1"], v["bits_w3"], v["bits_w2"]) for k, v in experts.items()}
         assert engram["row_bytes"] == F.ENGRAM_ROW, "engram format changed mid-conversion"
 
@@ -300,7 +331,13 @@ class Converter:
                     tid, kind, payload = jobs.get_nowait()
                 except queue.Empty:
                     return
-                data = self.download(kind, payload)
+                try:
+                    data = self.download(kind, payload)
+                except Exception as exc:
+                    with cond:
+                        results[tid] = exc
+                        cond.notify_all()
+                    return
                 n = sum(a.nbytes for a in (data.values() if isinstance(data, dict) else data))
                 with cond:
                     self.bytes_in += n
@@ -317,6 +354,8 @@ class Converter:
                 cond.wait_for(lambda: tid in results)
                 data = results.pop(tid)
                 cond.notify_all()
+            if isinstance(data, Exception):
+                raise RuntimeError(f"failed to download {tid}") from data
             self.write(tid, kind, payload, data)
             dt = time.time() - self.t0
             free = shutil.disk_usage(self.out).free / 1e9

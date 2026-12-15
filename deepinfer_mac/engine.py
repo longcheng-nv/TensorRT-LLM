@@ -29,8 +29,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
@@ -197,21 +199,64 @@ class Grammar:
 
 IMAGE_PLACEHOLDER = "<｜image｜>"  # what deepseek-recipe renders
 IMAGE_TOKEN = "<｜deepseek_image｜>"  # how this checkpoint's tokenizer spells image_token_id
-_recipe_tokenizers: dict = {}
+_GROUNDING = re.compile(r"<｜/?(?:box|point|polygon|ref)｜>")
+
+
+@lru_cache(maxsize=2)
+def _prompt_tokenizer(root: Path):
+    """The 1214 reference encodes literal spans without the added vocabulary."""
+    from tokenizers import Tokenizer
+
+    data = json.loads((root / "tokenizer.json").read_bytes())
+    controls = {t["content"]: t["id"] for t in data["added_tokens"]}
+    controls[IMAGE_PLACEHOLDER] = controls[IMAGE_TOKEN]
+    data["added_tokens"] = []
+    data["padding"] = data["truncation"] = None
+    return Tokenizer.from_str(json.dumps(data, ensure_ascii=False)), controls
+
+
+def _prompt_ids(rendered, root: Path) -> list[int]:
+    """Keep recipe's template boundaries, including the positions of genuine images."""
+    plain, controls = _prompt_tokenizer(root)
+    text = rendered.prompt
+    ids = []
+    cursor = 0
+    assistant = parameter = False
+    for start, end in rendered.special_ranges:
+        # recipe 0.2.0 marks grounding in assistant content, but omits it in tool
+        # arguments. Only a template-generated DSML parameter can open this span.
+        if parameter:
+            for m in _GROUNDING.finditer(text, cursor, start):
+                ids.extend(plain.encode(text[cursor:m.start()], add_special_tokens=False).ids)
+                ids.append(controls[m.group()])
+                cursor = m.end()
+        if start > cursor:
+            ids.extend(plain.encode(text[cursor:start], add_special_tokens=False).ids)
+        token = text[start:end]
+        ids.append(controls[token])
+        if token == "<｜Assistant｜>":
+            assistant = True
+        elif token in ("<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "<｜latest_reminder｜>"):
+            assistant = False
+        parameter = assistant and token == "｜DSML｜" and text.startswith(" parameter ", end)
+        cursor = end
+    if cursor < len(text):
+        ids.extend(plain.encode(text[cursor:], add_special_tokens=False).ids)
+    if ids.count(controls[IMAGE_TOKEN]) != len(rendered.image_sources):
+        raise ValueError("Image tokens do not match the number of supplied images")
+    return ids
 
 
 def encode_conversation(conversation, root: Path, raw_sources: bool = False) -> tuple[list[int], list]:
-    """deepseek-recipe rendering -> token ids, plus the image sources in placeholder order. The
-    image placeholder is spelled differently across tokenizer revisions (the reference takes its id
-    from the config), so it is respelled here before encoding."""
-    from deepseek_recipe import DeepseekV41Encoding, Tokenizer
+    """Return prompt token IDs and image sources in placeholder order."""
+    from deepseek_recipe import DeepseekV41Encoding
 
-    tok = _recipe_tokenizers.get(root) or _recipe_tokenizers.setdefault(root, Tokenizer.from_file(str(root / "tokenizer.json")))
-    enc = DeepseekV41Encoding()
-    rendered = enc.render_conversation(conversation)
-    if not rendered.image_sources:
-        return list(enc.with_tokenizer(tok).encode(conversation)), []
-    ids = list(tok.encode(rendered.prompt.replace(IMAGE_PLACEHOLDER, IMAGE_TOKEN)))
+    rendered = DeepseekV41Encoding().render_conversation(conversation)
+    if IMAGE_TOKEN in rendered.prompt and any(
+        IMAGE_TOKEN in msg.content or IMAGE_TOKEN in (msg.reasoning_content or "") for msg in conversation.messages
+    ):
+        raise ValueError(f"Reserved token {IMAGE_TOKEN} in text. Supply images as image blocks.")
+    ids = _prompt_ids(rendered, root)
     if raw_sources:
         return ids, list(rendered.image_sources)
     images = []
@@ -420,7 +465,7 @@ class LLM:
 
         if not hasattr(self, "_kv_files_hash"):
             h = hashlib.sha1()
-            for name in ("inference_config.json", "layout.json"):
+            for name in ("inference_config.json", "layout.json", "source.json"):
                 f = self.root / name
                 h.update(f.read_bytes() if f.exists() else b"-")
             self._kv_files_hash = h.hexdigest()

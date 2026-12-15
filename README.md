@@ -5,7 +5,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple">
   <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white">
   <a href="https://github.com/ml-explore/mlx"><img alt="MLX" src="https://img.shields.io/badge/backend-MLX-orange"></a>
-  <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"><img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash-536af5"></a>
+  <a href="https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"><img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash-536af5"></a>
   <a href="../../actions/workflows/ci.yml"><img alt="CI" src="../../actions/workflows/ci.yml/badge.svg"></a>
 </p>
 
@@ -23,7 +23,9 @@ weights take 7.6 GB, and the 6 routed experts each layer picks per token are rea
 
 Supported models:
 
-- DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1017`)
+- DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)
+
+For a 1017 to 1214 upgrade, convert into an empty directory. The checkpoints share task IDs but have different byte offsets. Only resume with matching `source.json` metadata. Run `doctor` before inference. Earlier benchmark results describe 1017.
 
 Supported features:
 
@@ -234,7 +236,7 @@ with CPU emulations of its TileLang kernels — as the oracle:
   rounding disabled; Engram hash ids identical; converted Engram rows within 0.64% of the originals.
 
 ```bash
-DSV41_REF=/path/to/DeepSeek-V4.1-Flash-1017/inference pytest tests/
+DSV41_REF=/path/to/DeepSeek-V4.1-Flash-1214/inference pytest tests/
 ```
 
 ## Contributing

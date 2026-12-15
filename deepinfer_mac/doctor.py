@@ -14,6 +14,7 @@ def conversion_status(root: Path) -> tuple[int, int, float]:
     """(tasks done, tasks total, bytes still to download)."""
     from .convert import remote as R
 
+    R.check_source(root)
     c = R.Converter.__new__(R.Converter)
     c.idx = json.loads(R.INDEX.read_text())
     c.inf = json.loads((root / "inference_config.json").read_text())
@@ -28,7 +29,30 @@ def conversion_status(root: Path) -> tuple[int, int, float]:
     return len(done & {t[0] for t in tasks}), total, left
 
 
+def check_outputs(root: Path) -> None:
+    """Check file coverage and raw array lengths without loading any model weights."""
+    inf = json.loads((root / "inference_config.json").read_bytes())
+    layout = json.loads((root / "layout.json").read_bytes())
+    files = {"embed.bf16": inf["vocab_size"] * inf["dim"] * 2}
+    for layer, rows in zip(inf["engram_layer_ids"], inf["engram_num_embeddings"], strict=True):
+        files[f"engram/L{layer:02d}.bin"] = rows * layout["engram"]["row_bytes"]
+    for prefix, layers, experts in (("L", inf["n_layers"], inf["n_routed_experts"]),
+                                    ("M", inf["n_mtp_layers"], inf["dspark_n_routed_experts"])):
+        for i in range(layers):
+            name = f"L{i:02d}" if prefix == "L" else f"M{i}"
+            files[f"experts/{name}.bin"] = experts * layout["experts"][name]["stride"]
+            files[f"dense/{name}.safetensors"] = None
+    for name in ("dense/globals.safetensors", "vision.safetensors", "tokenizer.json",
+                 "tokenizer_config.json", "config.json", "encoding.py"):
+        files[name] = None
+    for name, size in files.items():
+        actual = (root / name).stat().st_size
+        if not actual or (size is not None and actual != size):
+            raise ValueError(f"{name}: unexpected size {actual}, expected {size or 'a nonempty file'}")
+
+
 def main(root: Path):
+    from .convert import hf
     from .weights import available_memory, default_expert_budget, total_memory
 
     print(f"model dir: {root}")
@@ -36,7 +60,15 @@ def main(root: Path):
     if not (root / "inference_config.json").exists():
         print("  ✗ not converted yet: run `python -m deepinfer_mac convert`")
         return
-    done, total, left = conversion_status(root)
+    try:
+        done, total, left = conversion_status(root)
+        if done == total:
+            check_outputs(root)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"  conversion: invalid ({exc})")
+        print("not ready yet")
+        return
+    print(f"  source: {hf.REPO}@{hf.REVISION}")
     state = "complete" if done == total else f"{done}/{total} tasks, {_gb(left)} left to download"
     print(f"  conversion: {state}")
     ok &= done == total
@@ -52,5 +84,5 @@ def main(root: Path):
     print("  largest processes: " + ", ".join(f"{n} {r / 2**20:.1f} GB" for r, n in top))
     proxy = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True).stdout
     if "utun" in proxy:
-        print("  note: default route is a VPN/TUN interface; the converter reaches ModelScope directly anyway")
+        print("  note: default route is a VPN/TUN interface; the converter uses Hugging Face")
     print("ready to run" if ok else "not ready yet")
