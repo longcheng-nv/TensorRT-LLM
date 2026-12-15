@@ -44,6 +44,7 @@ import gc
 import json
 import os
 import shutil
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -62,8 +63,8 @@ from deepinfer_mac.model import model as M  # noqa: E402
 from deepinfer_mac.model import ops  # noqa: E402
 from deepinfer_mac.store import ExpertStore  # noqa: E402
 
-SCRATCH = Path("/private/tmp/claude-502/-Users-loncheng-Models/60697234-ef74-4285-9fb6-da2f8011ce9b/scratchpad/quant-gate")
-REF_CONFIG = Path("/Users/loncheng/Models/DeepSeek-V4.1-Flash-1017-ref/inference/config.json")
+SCRATCH = Path(tempfile.mkdtemp(prefix="dsv41-quant-1214-"))
+REF_CONFIG = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser() / "config.json"
 
 GATE_COS = 0.9999  # production path vs. dequantized reference of the same bytes
 # quantization damage floors (cos of the routed-expert output vs. the fp4-exact original weights),

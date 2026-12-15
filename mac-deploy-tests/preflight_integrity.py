@@ -1,6 +1,6 @@
 """Pre-flight integrity gate for the DeepInfer-Mac conversion.
 
-1. Confirms the Hugging Face repo sha equals the revision pinned in deepinfer_mac/convert/hf.py.
+1. Checks the pinned Hugging Face revision, independent of future changes to main.
 2. Range-reads the safetensors header of all 48 shards at that pinned revision (direct, no proxy)
    and checks every tensor's dtype/shape/absolute byte offsets against the converter's bundled
    tensor_index.json. Any mismatch means the converter would read garbage: abort.
@@ -30,15 +30,21 @@ def session() -> requests.Session:
 
 
 def get(s: requests.Session, path: str, start: int, end: int) -> bytes:
-    r = s.get(hf.url(path), headers={"Range": f"bytes={start}-{end - 1}"}, timeout=60)
-    r.raise_for_status()
-    assert r.status_code == 206, (path, r.status_code)
-    return r.content
+    with s.get(hf.url(path), headers={"Range": f"bytes={start}-{end - 1}"}, timeout=60, stream=True) as r:
+        r.raise_for_status()
+        if r.status_code != 206 or not r.headers.get("Content-Range", "").startswith(f"bytes {start}-{end - 1}/"):
+            raise ValueError(f"{path}: expected range {start}-{end - 1}, got {r.status_code} {r.headers.get('Content-Range')}")
+        data = r.raw.read(end - start)
+        if len(data) != end - start:
+            raise ValueError(f"{path}: short range response")
+        return data
 
 
 def check_shard(shard: str, expected: dict) -> tuple[str, int, int, list[str]]:
     s = session()
     n = struct.unpack("<Q", get(s, shard, 0, 8))[0]
+    if not 0 < n <= 100_000_000:
+        raise ValueError(f"{shard}: invalid safetensors header length {n}")
     h = json.loads(get(s, shard, 8, 8 + n))
     h.pop("__metadata__", None)
     problems = []
@@ -65,17 +71,23 @@ def check_shard(shard: str, expected: dict) -> tuple[str, int, int, list[str]]:
 def main() -> int:
     t0 = time.time()
     s = session()
-    api = s.get(f"https://huggingface.co/api/models/{hf.REPO}", timeout=60).json()
+    response = s.get(f"https://huggingface.co/api/models/{hf.REPO}/revision/{hf.REVISION}", timeout=60)
+    response.raise_for_status()
+    api = response.json()
     sha = api.get("sha")
     print(f"repo {hf.REPO} sha={sha} lastModified={api.get('lastModified')} pinned={hf.REVISION}")
     if sha != hf.REVISION:
-        print("FAIL: repo sha differs from pinned REVISION (repo updated?) — re-verify before converting")
+        print("FAIL: Hub returned a different revision")
+        return 1
     idx = json.load(open(INDEX))
     by_shard: dict[str, dict] = {}
     for k, v in idx.items():
         by_shard.setdefault(v["shard"], {})[k] = v
     shards = sorted(by_shard)
     print(f"tensor_index.json: {len(idx)} tensors across {len(shards)} shards")
+    if len(shards) != 48 or len(idx) != 96085:
+        print("FAIL: the complete Flash-1214 index should contain 48 shards and 96,085 tensors")
+        return 1
     total_bytes = sum(v["end"] - v["start"] for v in idx.values())
     print(f"total payload bytes: {total_bytes / 1e9:.3f} GB")
     bad = 0

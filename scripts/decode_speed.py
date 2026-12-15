@@ -14,7 +14,7 @@ _M.MoE.SPEC_K = int(os.environ.get("SPEC_K", "0"))
 _M.MoE.SPEC_K2 = int(os.environ.get("SPEC_K2", str(_M.MoE.SPEC_K2)))
 _M.MoE.PREFILL_TOPK = int(os.environ.get("PREFILL_TOPK", "0"))
 _M.MoE.LOOKAHEAD = _M.MoE.LOOKAHEAD or _M.MoE.LOOKAHEAD_K > 0
-llm = LLM(expert_cache_gb=float(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1][0].isdigit() else None)
+llm = LLM(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac"), expert_cache_gb=float(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1][0].isdigit() else None)
 if "--real-engram" not in sys.argv:
     class Zeros:
         def lookup(self, layer, ids): return mx.zeros((*ids.shape, 256), dtype=mx.bfloat16)

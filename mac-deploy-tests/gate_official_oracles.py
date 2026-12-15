@@ -2,7 +2,7 @@
 """Weights-free parity gates: DeepInfer-Mac (MLX port) vs the OFFICIAL deepseek-ai/DeepInfer oracles.
 
 The official engine cannot run on a Mac, but its pure-Python contract code can: this runner drives
-it (in a transformers-4.50 venv) and the Mac port (in its own venv) over identical inputs, dumps
+it and the Mac port in separate Python processes over identical inputs, dumps
 JSON from each side, and compares.  Nothing downloads, nothing is written into either repo.
 
   H1 tokenizer-policy parity   official get_hf_tokenizer ids vs the Mac tokenizer / engine.encode
@@ -12,14 +12,13 @@ JSON from each side, and compares.  Nothing downloads, nothing is written into e
 
 Exit status 0 only if H1-H4 PASS (with the documented, asserted exceptions in H4).
 
-Re-run:
-  python3 /Users/loncheng/Models/dsv41-mac-tests/gate_official_oracles.py \
-      --workdir /private/tmp/claude-502/-Users-loncheng-Models/60697234-ef74-4285-9fb6-da2f8011ce9b/scratchpad/oracle-gate
-
-The official-side venv is a scratch venv from the audit; if it is gone, recreate it with
-  python3.12 -m venv <dir> && <dir>/bin/pip install transformers==4.50.0 tokenizers==0.21.4 \
-      huggingface_hub==0.36.2 safetensors==0.8.0 torch==2.13.0 einops numpy psutil pyzmq posix_ipc orjson pillow
-and pass --official-python <dir>/bin/python.
+Use the standalone oracle venv. Transformers 5 currently changes the Llama tokenizer's
+pre-tokenizer, so load the official reference using transformers 4.50.0:
+    uv venv --python 3.12 /Users/loncheng/Models/dsv41-mac-tests/.venv
+    uv pip install --python /Users/loncheng/Models/dsv41-mac-tests/.venv/bin/python \
+        transformers==4.50.0 tokenizers==0.21.4 huggingface_hub==0.36.2 safetensors==0.8.0 \
+        torch==2.13.0 einops numpy psutil pyzmq posix_ipc orjson pillow
+Set ORACLE_GATE_OFFICIAL_PYTHON to use another Python executable.
 """
 
 from __future__ import annotations
@@ -39,11 +38,10 @@ HERE = Path(__file__).resolve().parent
 DEFAULTS = {
     "official_repo": "/Users/loncheng/Models/DeepInfer",
     "mac_repo": "/Users/loncheng/Models/DeepInfer-Mac",
-    "ref": "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1017-ref",
-    "official_python": "/private/tmp/claude-502/-Users-loncheng-Models/60697234-ef74-4285-9fb6-da2f8011ce9b/scratchpad/official-deepinfer/.venv-torch/bin/python",
+    "ref": str(Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser().parent),
+    "official_python": "/Users/loncheng/Models/dsv41-mac-tests/.venv/bin/python",
     "mac_python": "/Users/loncheng/Models/DeepInfer-Mac/.venv/bin/python",
 }
-OFFICIAL_MODEL_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1017"  # examples/_config.py DEFAULT_MODEL_NAME; resolved via DEEPINFER_HF_MODEL_DIR
 REASONING_EFFORT = "high"
 IMAGE_MARKERS = ("<｜deepseek_image｜>", "<image>")  # spellings used by examples/_prompts.py offline prompts
 SPECIAL_TOKENS = [
@@ -132,8 +130,12 @@ def build_inputs(args) -> dict:
     prompts = extract_offline_prompts(Path(args.official_repo) / "examples" / "_prompts.py")
     goldens = [(ref / "encoding" / "tests" / f"test_output_{i}.txt").read_text() for i in range(1, 6)]
     bodies = [{"index": i, "messages": [{"role": "user", "content": prompt_to_openai_content(p)}]} for i, p in enumerate(prompts)]
+    # The 1214 reference keeps literal special-token spellings separate from
+    # template control tokens even when an image is present.
+    for placeholder in ("", "<image>"):
+        probe = "Explain <think>, ｜DSML｜ and <｜ref｜>." + placeholder
+        bodies.append({"index": len(bodies), "messages": [{"role": "user", "content": prompt_to_openai_content(probe)}]})
     return {
-        "official_model_name": OFFICIAL_MODEL_NAME,
         "reasoning_effort": REASONING_EFFORT,
         "special_tokens": SPECIAL_TOKENS,
         "mm_span_tokens": MM_SPAN_TOKENS,
@@ -303,7 +305,7 @@ def gate_h2(O: dict, M: dict) -> bool:
     cmp("dflash_cfg.pad_token_id / engine sampling blacklist contains pad", df["pad_token_id"], 2 if 2 in M["tokenizer"]["blacklist"] else None)
     g.info("dflash_cfg.dspark_target_attn_input", f"official={df.get('dspark_target_attn_input')} (no Mac Args field; structural choice in dspark.py)")
     # attention topology
-    kinds, ratios = aml["kinds"], aml["ratios"]
+    kinds = aml["kinds"]
     mac_ratios = list(A["compress_ratios"])
     expect_kinds = ["window" if r == 0 else f"compress{r}" for r in mac_ratios[: A["n_layers"]]] + ["HEAD"] + ["dflash"] * A["n_mtp_layers"]
     cmp("attn_module_list kinds from compress_ratios (40 backbone + head + 3 MTP)", kinds, expect_kinds, f"len {aml['len']} vs {len(expect_kinds)}")
@@ -469,6 +471,7 @@ def gate_h4(O: dict, M: dict, inputs: dict) -> bool:
            "fixture 4: encoding.py's internal `task: action` token <｜action｜> has no OpenAI-request equivalent, so the recipe renders a plain assistant turn; "
            "fixture 2 thinking-mode row only adds the Reasoning Effort header to a chat-mode golden")
     # b) official offline prompts, both renderers, chat + thinking(high)
+    g.check(len(oe["offline"]) == len(mr["offline"]) == len(inputs["offline_bodies"]), "all offline inputs were rendered")
     for ob, mb in zip(oe["offline"], mr["offline"]):
         for mode in ("chat", "thinking"):
             o, m = ob["renders"][mode], mb["renders"][mode]
@@ -476,10 +479,10 @@ def gate_h4(O: dict, M: dict, inputs: dict) -> bool:
                 g.check(False, f"offline prompt {ob['index']} [{mode}] mac render", m["error"])
                 continue
             same = o["prompt"] == m["prompt"]
-            same_ids = o.get("ids_no_special") == m["ids"]
+            same_ids = o.get("prompt_ids") == m["ids"]
             g.check(same and same_ids and o["n_images"] == m["n_images"] and m["ids"][:1] == [0] and m["ids"].count(0) == 1,
                     f"offline prompt {ob['index']} [{mode}{', effort=' + inputs['reasoning_effort'] if mode == 'thinking' else ''}]: byte-equal render, equal ids",
-                    f"chars {o['chars']}/{m['chars']} tokens official={len(o.get('ids_no_special', []))} mac={len(m['ids'])} images={o['n_images']}/{m['n_images']} "
+                    f"chars {o['chars']}/{m['chars']} tokens official={len(o.get('prompt_ids', []))} mac={len(m['ids'])} images={o['n_images']}/{m['n_images']} "
                     f"tail={m['prompt'][-28:]!r}")
             if not same:
                 a, b = o["prompt"], m["prompt"]
@@ -504,9 +507,9 @@ def main() -> int:
             return 2
     for k in ("official_python", "mac_python"):
         if not os.access(getattr(args, k), os.X_OK):
-            print(f"missing interpreter for --{k.replace('_', '-')}: {getattr(args, k)}  (see the module docstring to recreate the scratch venv)")
+            print(f"missing interpreter for --{k.replace('_', '-')}: {getattr(args, k)} (see this module docstring)")
             return 2
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="oracle-gate-"))
+    workdir = Path(args.workdir).resolve() if args.workdir else Path(tempfile.mkdtemp(prefix="oracle-gate-"))
     workdir.mkdir(parents=True, exist_ok=True)
     print(f"workdir: {workdir}")
 

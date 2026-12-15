@@ -15,13 +15,14 @@ deepinfer_mac/server.py and deepseek_recipe 0.2.0):
     so per-request timeouts are generous and max_tokens is kept small.
 
 Run:  DSV41_BASE_URL=http://127.0.0.1:8000 .venv/bin/python -m pytest -q -s test_api_e2e.py
-Env:  DSV41_BASE_URL (default http://127.0.0.1:8000), DSV41_MODEL (default from /v1/models),
+Env:  DSV41_BASE_URL (default http://127.0.0.1:8000), DSV41_API_MODEL (default from /v1/models),
       DSV41_TIMEOUT seconds (default 3600), DSV41_MAX_TOKENS (default 48), DSV41_SKIP_SLOW=1 to skip
       the long-context tests.
-Each request's latency / usage / text head is appended to results.jsonl for the final report.
+Set DSV41_API_RESULTS to redirect the JSONL request log.
 """
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import os
@@ -36,8 +37,8 @@ BASE = os.environ.get("DSV41_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 TIMEOUT = float(os.environ.get("DSV41_TIMEOUT", "3600"))
 MAXTOK = int(os.environ.get("DSV41_MAX_TOKENS", "48"))
 SKIP_SLOW = os.environ.get("DSV41_SKIP_SLOW") == "1"
-RESULTS = Path(__file__).with_name("results.jsonl")
-REF = Path("/Users/loncheng/Models/DeepSeek-V4.1-Flash-1017-ref")
+RESULTS = Path(os.environ.get("DSV41_API_RESULTS", Path(__file__).with_name("results-1214.jsonl")))
+REF = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser().parent
 NO_THINK = {"thinking": {"type": "disabled"}}
 
 
@@ -55,8 +56,8 @@ def client():
 
 @pytest.fixture(scope="session")
 def model(client) -> str:
-    if os.environ.get("DSV41_MODEL"):
-        return os.environ["DSV41_MODEL"]
+    if os.environ.get("DSV41_API_MODEL"):
+        return os.environ["DSV41_API_MODEL"]
     r = client.get("/v1/models")
     r.raise_for_status()
     return r.json()["data"][0]["id"]
@@ -147,16 +148,16 @@ def test_prompt_tokens_match_reference_encoder(client, model):
     """usage.prompt_tokens must equal the token count of the reference-rendered prompt (+ generation header)."""
     import sys
     sys.path.insert(0, str(REF / "encoding"))
-    from encoding import encode_messages  # type: ignore  # noqa: E402  (official reference encoder)
+    from types import SimpleNamespace
+    from encoding import encode_messages, tokenize_prompt  # type: ignore  # noqa: E402  (official reference encoder)
     from tokenizers import Tokenizer  # noqa: E402
     tok = Tokenizer.from_file(str(REF / "tokenizer.json"))
     messages = [{"role": "user", "content": "Reply with exactly the word: pong"}]
     rendered = encode_messages(messages, thinking_mode="chat")
-    ref_ids = tok.encode(rendered, add_special_tokens=False).ids
+    ref_ids = tokenize_prompt(rendered, SimpleNamespace(backend_tokenizer=tok))
     _, js = chat(client, model, messages, max_tokens=4, name="prompt_tokens")
     got = js["usage"]["prompt_tokens"]
-    # engine prepends BOS (id 0) explicitly; allow +/-2 for header/BOS accounting differences
-    assert abs(got - len(ref_ids)) <= 2, (got, len(ref_ids), rendered[-120:])
+    assert got == len(ref_ids), (got, len(ref_ids), rendered[-120:])
     _record("prompt_tokens_detail", server=got, reference=len(ref_ids))
 
 
@@ -253,8 +254,16 @@ def test_code_generation_executes(client, model):
     text, _ = chat(client, model, [{"role": "user", "content": prompt}], max_tokens=120, name="codegen")
     m = re.search(r"```(?:python)?\s*(.*?)```", text, re.S)
     code = m.group(1) if m else text
-    ns: dict = {}
-    exec(compile(code, "<model>", "exec"), ns)  # noqa: S102 - deliberately executing model code in-process for the oracle
+    tree = ast.parse(code)
+    # Accept simple arithmetic, loops and recursion. No imports, file access or attributes.
+    assert len(tree.body) == 1 and isinstance(tree.body[0], ast.FunctionDef) and tree.body[0].name == "fib"
+    allowed = {"fib", "range", "int", "len", "abs", "sum"}
+    for node in ast.walk(tree):
+        assert not isinstance(node, (ast.Import, ast.ImportFrom, ast.Attribute, ast.ClassDef, ast.Global, ast.Nonlocal))
+        if isinstance(node, ast.Call):
+            assert isinstance(node.func, ast.Name) and node.func.id in allowed
+    ns: dict = {"__builtins__": {"range": range, "int": int, "len": len, "abs": abs, "sum": sum}}
+    exec(compile(tree, "<model>", "exec"), ns)
     assert [ns["fib"](i) for i in range(10)] == [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
 
 
@@ -332,6 +341,31 @@ def test_tool_call_round_trip(client, model):
     msgs += [ch["message"], {"role": "tool", "tool_call_id": calls[0]["id"], "content": json.dumps({"temp_c": 18, "sky": "cloudy"})}]
     text2, js2 = chat(client, model, msgs, max_tokens=48, extra={"tools": tools}, name="tool_result")
     assert "18" in text2 or "cloud" in text2.lower(), text2
+
+
+def test_parallel_tool_calls_round_trip(client, model):
+    """Two independent calls from one assistant turn, with results returned out of order."""
+    tools = [{"type": "function", "function": {
+        "name": "lookup_code",
+        "description": "Get the numeric code for one city.",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    }}]
+    msgs = [{"role": "user", "content": "Call lookup_code for Paris and Tokyo in parallel. Emit both calls in this "
+             "one turn. After both results arrive, reply with only the two codes in Paris, Tokyo order."}]
+    _, reply = chat(client, model, msgs, max_tokens=192, extra={"tools": tools}, name="parallel_tools")
+    choice = reply["choices"][0]
+    calls = choice["message"].get("tool_calls") or []
+    assert choice["finish_reason"] == "tool_calls" and len(calls) == 2, choice
+    assert len({call["id"] for call in calls if call.get("id")}) == 2, calls
+    assert all(call["function"]["name"] == "lookup_code" for call in calls)
+    codes = {"paris": "3187", "tokyo": "6294"}
+    by_id = {call["id"]: json.loads(call["function"]["arguments"])["city"].lower() for call in calls}
+    assert set(by_id.values()) == set(codes), by_id
+    msgs.append(choice["message"])
+    for call_id, city in reversed(list(by_id.items())):
+        msgs.append({"role": "tool", "tool_call_id": call_id, "content": json.dumps({"code": codes[city]})})
+    answer, _ = chat(client, model, msgs, max_tokens=48, extra={"tools": tools}, name="parallel_results")
+    assert re.findall(r"\d+", answer) == ["3187", "6294"], answer
 
 
 # ---------------------------------------------------------------- long context / prefix reuse

@@ -8,6 +8,7 @@ Run from anywhere:
 """
 from __future__ import annotations
 
+import os
 import argparse
 import json
 import re
@@ -51,7 +52,7 @@ def check(kind: str, schema: str, text: str) -> tuple[bool, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/Users/loncheng/Models/dsv41-mac")
+    ap.add_argument("--model", default=os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac"))
     ap.add_argument("--cache-gb", type=float, default=10.0)
     ap.add_argument("--thinking", action="store_true", help="also run each case in thinking mode (grammar triggers after </think>)")
     a = ap.parse_args()
@@ -65,7 +66,6 @@ def main() -> int:
             ids, _ = llm.chat_prompt([{"role": "user", "content": prompt}], thinking=thinking, **({"reasoning_effort": "low"} if thinking else {}))
             if thinking:
                 so_args["trigger_token_ids"] = [THINK_END_ID]
-            import os
             think_max = int(os.environ.get("SO_THINK_MAX_TOKENS", "512"))
             sp = SamplingParams(temperature=0, max_tokens=think_max if thinking else 128, so_args=so_args)
             t0 = time.perf_counter()

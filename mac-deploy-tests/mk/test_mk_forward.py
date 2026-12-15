@@ -3,13 +3,13 @@ reference from a state snapshot, restore, run the fused path, compare logits; co
 from the fused path. usage: test_mk_forward.py [--steps 12] [--cache-gb 16] [--fixed]"""
 from __future__ import annotations
 
+import os
 import argparse
 import sys
 
 import numpy as np
 
 sys.path.insert(0, "/Users/loncheng/Models/DeepInfer-Mac")
-import mlx.core as mx  # noqa: E402
 
 from deepinfer_mac import LLM  # noqa: E402
 from deepinfer_mac.model import model as M  # noqa: E402
@@ -25,10 +25,10 @@ def main():
     M.MoE.SPEC_K = 0
     if a.fixed:
         M.MoE.FIXED_EXPERTS = list(range(6))
-    llm = LLM("/Users/loncheng/Models/dsv41-mac", expert_cache_gb=a.cache_gb)
+    llm = LLM(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac"), expert_cache_gb=a.cache_gb)
     ids, _ = llm.chat_prompt([{"role": "user", "content": a.prompt}])
     M.Transformer.MK = False
-    M.MoE.MK = False
+    M.MoE.MK = M.Attention.MK = False
     st, logits, _, _ = llm._prefill(ids, False)
     tok = int(np.argmax(np.array(logits[-1])))
     agree, cosines, maxrel = 0, [], []
@@ -36,11 +36,11 @@ def main():
     for step in range(a.steps):
         snap = st.snapshot()
         M.Transformer.MK = False
-        M.MoE.MK = False
+        M.MoE.MK = M.Attention.MK = False
         lr = np.array(llm.model.forward(st, [tok])[-1])
         st.restore(snap)
         M.Transformer.MK = True
-        M.MoE.MK = True
+        M.MoE.MK = M.Attention.MK = True
         lm = np.array(llm.model.forward(st, [tok])[-1])
         cos = float(np.dot(lr, lm) / (np.linalg.norm(lr) * np.linalg.norm(lm)))
         rel = float(np.abs(lr - lm).max() / np.abs(lr).max())
@@ -55,6 +55,8 @@ def main():
         tok = int(np.argmax(lm))
         out.append(tok)
     print(f"argmax agreement {agree}/{a.steps}; min cos {min(cosines):.7f}")
+    if agree != a.steps or not np.isfinite(cosines).all():
+        raise SystemExit("MK logits are non-finite or disagree with the reference tokens")
     if not a.fixed:
         print("text:", llm.tokenizer.decode(out))
 

@@ -222,9 +222,14 @@ def main() -> None:
 
     # ------------------------------------------------------------------ encoder (H4)
     try:
+        from types import SimpleNamespace
+        from tokenizers import Tokenizer
         from common.encoder import load_encoder  # eval/common/encoder.py
 
-        enc = load_encoder(inputs["official_model_name"])  # resolves via DEEPINFER_HF_MODEL_DIR; HF_HUB_OFFLINE guards the rest
+        # DeepInfer only applies the HF override for its built-in default repo.
+        # Use an explicit local path to test this exact pinned checkpoint.
+        enc = load_encoder(ref)
+        backend = SimpleNamespace(backend_tokenizer=Tokenizer.from_file(os.path.join(ref, "tokenizer.json")))
         enc_file = os.path.realpath(enc.__file__)
         if not enc_file.startswith(ref + os.sep):
             raise RuntimeError(f"encoder loaded from outside the reference dir: {enc_file}")
@@ -243,8 +248,7 @@ def main() -> None:
                     kwargs["reasoning_effort"] = inputs["reasoning_effort"]
                 prompt, media = enc.encode_messages(body["messages"], return_multi_modal_data=True, **kwargs)
                 rec = {"prompt": prompt, "n_images": len(media["images"]), "chars": len(prompt)}
-                if "tokenizer" in out:
-                    rec["ids_no_special"] = tok.encode(prompt, add_special_tokens=False)
+                rec["prompt_ids"] = enc.tokenize_prompt(prompt, backend)
                 row["renders"][mode] = rec
             e["offline"].append(row)
         out["encoder"] = e

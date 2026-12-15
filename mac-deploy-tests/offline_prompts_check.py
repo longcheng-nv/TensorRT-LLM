@@ -11,6 +11,7 @@ Run from the DeepInfer-Mac repo root:
 """
 from __future__ import annotations
 
+import os
 import argparse
 import json
 import math
@@ -24,7 +25,7 @@ from deepinfer_mac.engine import EOS_ID  # noqa: E402
 
 IMG = "<｜deepseek_image｜>"
 IMAGES = Path("/Users/loncheng/Models/DeepInfer/examples/images")
-REF_IMAGES = Path("/Users/loncheng/Models/DeepSeek-V4.1-Flash-1017-ref/inference/examples/images")
+REF_IMAGES = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser() / "examples/images"
 
 # (prompt, images, expected substring in the answer) -- verbatim from DeepInfer examples/_prompts.py
 TEST_DATA = [
@@ -57,7 +58,7 @@ def find_image(name: str) -> str | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/Users/loncheng/Models/dsv41-mac")
+    ap.add_argument("--model", default=os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac"))
     ap.add_argument("--cache-gb", type=float, default=10.0)
     ap.add_argument("--text-only", action="store_true")
     ap.add_argument("--max-tokens", type=int, default=32, help="official uses 128; answers are short, keep SSD time bounded")
@@ -70,7 +71,8 @@ def main() -> int:
             continue
         paths = [find_image(n) for n in imgs]
         if any(p is None for p in paths):
-            print(f"SKIP sample {i}: missing image(s) {imgs}")
+            ok = False
+            print(f"FAIL sample {i}: missing image(s) {imgs}")
             continue
         ids = llm.encode(prompt)
         sp = SamplingParams(temperature=0.4, max_tokens=a.max_tokens, seq_seed=i, top_logprobs=4)
@@ -93,7 +95,7 @@ def main() -> int:
         results.append({"sample": i, "pass": bool(hit and finite), "text": text, "decode_ppl": ppl, "finish": finish,
                         "images": len(imgs), "stats": llm.last_stats, "seconds": round(dt, 1)})
         llm.reset()
-    Path("/Users/loncheng/Models/dsv41-mac-tests/offline_prompts_results.json").write_text(json.dumps(results, ensure_ascii=False, indent=1))
+    Path(os.environ.get("DSV41_OFFLINE_RESULTS", Path(__file__).with_name("offline_prompts_results-1214.json"))).write_text(json.dumps(results, ensure_ascii=False, indent=1))
     print("OFFLINE PROMPTS", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

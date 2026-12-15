@@ -2,6 +2,7 @@
 experts? Runs the first N real layers twice on a real prompt -- once with the converted expert
 store, once with the routed experts' original FP4 tensors fetched from the Hub (bit-exact mxfp4) --
 and reports per-layer hidden-state cosine."""
+import os
 import json, sys
 from pathlib import Path
 import numpy as np, mlx.core as mx
@@ -14,7 +15,7 @@ from deepinfer_mac.model.engram import NgramHasher
 from deepinfer_mac.weights import DiskWeights
 
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 6
-root = Path("~/models/dsv41-mac").expanduser()
+root = Path(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac")).expanduser()
 cfg = json.loads((root / "inference_config.json").read_text())
 INDEX = json.loads((Path(__file__).resolve().parent.parent / "deepinfer_mac/convert/tensor_index.json").read_text())
 
@@ -39,7 +40,7 @@ class Original:
 
 
 a = Args.from_dict(cfg); a.n_layers = N
-w = DiskWeights(root, a.dim, a.engram_layer_ids, expert_budget=3 << 30)
+w = DiskWeights(root, a.dim, a.engram_layer_ids, expert_budget=6 << 30)
 a.engram_layer_ids = tuple(l for l in a.engram_layer_ids if l < N)
 hasher = NgramHasher.load(a, root, cfg["engram_vocab_size"])
 ids, _, _ = build_chat(root, [{"role": "user", "content": "Explain in two sentences why rain leaves a fresh smell."}])
@@ -65,4 +66,7 @@ orig = run(Original())
 for i in range(N):
     x, y = conv[i].ravel(), orig[i].ravel()
     lay = json.loads((root / "layout.json").read_text())["experts"][f"L{i:02d}"]
-    print(f"layer {i} ({lay['bits_w1']}/{lay['bits_w3']}/{lay['bits_w2']}-bit experts): hidden cos vs original FP4 = {x @ y / np.linalg.norm(x) / np.linalg.norm(y):.5f}", flush=True)
+    cos = float(x @ y / np.linalg.norm(x) / np.linalg.norm(y))
+    if not np.isfinite(cos):
+        raise ValueError(f"non-finite hidden cosine for layer {i}")
+    print(f"layer {i} ({lay['bits_w1']}/{lay['bits_w3']}/{lay['bits_w2']}-bit experts): hidden cos vs original FP4 = {cos:.5f}", flush=True)

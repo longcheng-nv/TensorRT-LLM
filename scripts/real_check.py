@@ -12,6 +12,7 @@ recovered bit-exactly from the mxfp8 files.
     python scripts/real_check.py [N_LAYERS]
 """
 
+import os
 import json
 import sys
 import time
@@ -22,8 +23,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-ROOT = Path("~/models/dsv41-mac").expanduser()
-REF = Path("~/dl/dsv41-ref/inference").expanduser()
+ROOT = Path(os.environ.get("DSV41_MODEL", "/Users/loncheng/Models/dsv41-mac")).expanduser()
+REF = Path(os.environ.get("DSV41_REF", "/Users/loncheng/Models/DeepSeek-V4.1-Flash-1214-ref/inference")).expanduser()
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "tests"), str(REF)]
 
@@ -254,6 +255,11 @@ def main():
         b.register_forward_hook(lambda mod, inp, out, i=i: cap_ref.__setitem__(i, out[0].detach().float().numpy()))
     from deepinfer_mac.model import model as M
 
+    # The MK decode path skips Block.__call__. Exercise the reference path
+    # here and test the fused path separately in mk/test_mk_forward.py.
+    M.Transformer.MK = M.MoE.MK = M.Attention.MK = False
+    if not np.array_equal(h_ours, h_ref):
+        raise AssertionError("Engram hash IDs differ")
     orig = M.Block.__call__
 
     def wrapped(self, *args, **kw):
@@ -269,6 +275,8 @@ def main():
         for i in range(N):
             a, b = cap_ref[i].reshape(-1), cap_ours[i].reshape(-1)
             cos = float(a @ b / np.linalg.norm(a) / np.linalg.norm(b))
+            if not np.isfinite(cos):
+                raise AssertionError(f"{tag}: non-finite layer {i} cosine")
             worst = min(worst, cos)
             row.append(f"L{i}={cos:.5f}")
         print(f"{tag}: " + " ".join(row), f"| |h| ref {np.abs(cap_ref[N-1]).mean():.3f} ours {np.abs(cap_ours[N-1]).mean():.3f}")
@@ -285,11 +293,16 @@ def main():
         print(f"ours prefill {time.time() - t:.1f}s  (expert hit rate {STORE.hit_rate():.2f})")
         worst = compare(f"prefill {P} tok")
         for i in range(P, len(toks)):
+            cap_ref.clear()
+            cap_ours.clear()
             rm(torch.tensor([[toks[i]]]), i)
             ours.forward(st, [toks[i]])
             worst = min(worst, compare(f"decode @{i}"))
     finite = all(np.isfinite(v).all() for v in cap_ours.values())
     print(f"\nRESULT: worst layer cosine {worst:.5f}; finite={finite}; experts read {STORE.stats['bytes']/1e9:.1f} GB")
+
+    if not finite or (NOQUANT and worst < 0.9999):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
