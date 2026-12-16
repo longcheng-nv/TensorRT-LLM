@@ -7,7 +7,7 @@ overlaid by patches/sdk-minimal.local.yml for the local DeepInfer-Mac server. Th
 terminal front end: line input, dragged-in files, live output, approvals, sessions.
 
   * Type a request. Drag files from Finder into the Terminal window: image paths are attached as
-    images (the model sees them), every path is also kept in the text so the agent can use it.
+    images. Local videos and recordings supply timed frames and speech. Dragged paths stay in the text.
   * Ctrl+V pastes text or adds clipboard images to the draft. /paste sends images with a question.
   * /copy copies the last answer to the Mac clipboard.
   * The agent works in the directory dsv41 was started from: the macOS sandbox confines its writes
@@ -36,10 +36,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+if __package__:
+    from . import dsv41_media as media
+else:
+    import dsv41_media as media
+
 HERE = Path(__file__).resolve().parent
 PATCH = HERE / "patches" / "sdk-minimal.local.yml"
 DEFAULT_HOME = HERE.parent.parent / "dsh" / "home"  # /Users/<you>/Models/dsh/home
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+ATTACH_EXT = IMAGE_EXT | media.MEDIA_EXT
 EFFORTS = ("off", "low", "high", "max")
 # Appended to the next prompt after a step stopped at the output cap: the harness drops the cut tool
 # call, so without this the model cannot tell that its last action never ran.
@@ -279,25 +285,39 @@ class Live:
 _QUOTED = r"""(?:'([^'\n]+)'|"([^"\n]+)")"""
 _BARE = r"""(?:\\.|[^\s\\'"])+"""
 # A drag often follows Chinese text without a space. Ignore the inside of @ mentions.
-_PATH = re.compile(rf"(?<![a-zA-Z0-9_/@.\\])(?:{_QUOTED}|((?:~|/){_BARE}))")
-_IMG_ARG = re.compile(rf"(?:{_QUOTED}|({_BARE}))(?=\s|$)")
+_PATH = re.compile(rf"(?<![a-zA-Z0-9_/@.\\])(?:{_QUOTED}|((?:file://(?:localhost)?/|~|/(?!/)){_BARE}))")
+_FILE_ARG = re.compile(rf"(?:{_QUOTED}|({_BARE}))(?=\s|$)")
+_ATTACHED_SUFFIX = re.compile(r"(?:" + "|".join(map(re.escape, sorted(ATTACH_EXT))) + r")(?![A-Za-z0-9_./~-])", re.I)
+
+
+def absolute_path(name: str, cwd: str) -> str:
+    if name.startswith(("file:///", "file://localhost/")):
+        name = urllib.parse.unquote(urllib.parse.urlsplit(name).path)
+    return os.path.abspath(os.path.join(cwd, os.path.expanduser(name)))
 
 
 def local_path(m: re.Match, cwd: str) -> str:
     """Decode quoted or backslash-escaped paths from Terminal, iTerm2 and VS Code."""
     name = m.group(1) or m.group(2) or re.sub(r"\\(.)", r"\1", m.group(3))
-    return os.path.abspath(os.path.join(cwd, os.path.expanduser(name)))
+    return absolute_path(name, cwd)
 
 
 def image_block(path: str) -> dict:
     p = Path(path)
-    data = p.read_bytes()
+    if p.suffix.lower() in media.MEDIA_EXT:
+        raise ValueError("音视频请用 /video、/audio 或 --media")
+    if p.suffix.lower() not in IMAGE_EXT or not p.is_file():
+        raise ValueError(f"需要本地图片文件：{path}")
+    if p.stat().st_size > 50 * 1024**2:
+        raise ValueError(f"单张图片不能超过 50 MiB：{path}")
     mime = mimetypes.guess_type(p.name)[0] or "image/png"
     if p.suffix.lower() in (".heic", ".heif", ".tif", ".tiff", ".bmp"):  # re-encode with macOS sips
         with tempfile.TemporaryDirectory() as d:
             dst = Path(d) / (p.stem + ".jpg")
             subprocess.run(["sips", "-s", "format", "jpeg", str(p), "--out", str(dst)], check=True, capture_output=True)
             data, mime = dst.read_bytes(), "image/jpeg"
+    else:
+        data = p.read_bytes()
     return {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": mime}
 
 
@@ -331,8 +351,8 @@ def read_clipboard() -> tuple[str, list[dict]]:
 MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]+)"(:\d+(?:-\d+)?)?|((?:\\.|[^\s"\\])+))')
 MENTION_MAX_BYTES = int(os.environ.get("DSV41_MENTION_MAX_BYTES", 48_000))  # ~12K tokens of code
 BINARY_EXT = {".pdf", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".dmg", ".pkg", ".app", ".so", ".dylib",
-              ".o", ".a", ".bin", ".safetensors", ".npy", ".npz", ".pt", ".pth", ".onnx", ".mp3", ".mp4", ".mov",
-              ".wav", ".docx", ".xlsx", ".pptx", ".key", ".numbers", ".pages", ".sqlite", ".db", ".jar", ".class"}
+              ".o", ".a", ".bin", ".safetensors", ".npy", ".npz", ".pt", ".pth", ".onnx", ".docx", ".xlsx",
+              ".pptx", ".key", ".numbers", ".pages", ".sqlite", ".db", ".jar", ".class"} | media.MEDIA_EXT
 IGNORE_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache",
                ".tox", "build", "dist", ".idea", ".vscode", ".DS_Store", ".next", "target"}
 
@@ -418,9 +438,9 @@ def read_text(path: str, rng: tuple[int, int] | None) -> tuple[str | None, int, 
     return text, len(lines), truncated
 
 
-def expand_mentions(line: str, cwd: str) -> tuple[str, list[dict], list[str], list[str]]:
-    """-> (prompt text, extra text blocks with file contents, image paths, one note per mention)."""
-    blocks, images, notes = [], [], []
+def expand_mentions(line: str, cwd: str) -> tuple[str, list[dict], list[str], list[str], list[str]]:
+    """Return prompt, inline content, image paths, media paths and display notes."""
+    blocks, images, recordings, notes = [], [], [], []
     out, last = [], 0
     for m in MENTION.finditer(line):
         quoted, span, bare = m.groups()
@@ -450,6 +470,8 @@ def expand_mentions(line: str, cwd: str) -> tuple[str, list[dict], list[str], li
             if path not in images:
                 images.append(path)
             notes.append(f"🖼 {name}")
+        elif Path(path).suffix.lower() in media.MEDIA_EXT:
+            recordings.append(path)
         else:
             text, n_lines, truncated = read_text(path, rng)
             if text is None:
@@ -461,49 +483,67 @@ def expand_mentions(line: str, cwd: str) -> tuple[str, list[dict], list[str], li
             span = f"第 {rng[0]}-{rng[1]} 行" if rng else f"{n_lines} 行"
             notes.append(f"📄 {name}（{span}，约 {est_tokens(text):,} tok{'，已截断' if truncated else ''}）")
     out.append(line[last:])
-    return "".join(out), blocks, images, notes
+    return "".join(out), blocks, images, recordings, notes
 
 
 def build_input(line: str, extra_images: list[str] | None = None, cwd: str | None = None,
-                pasted: list[dict] | None = None) -> tuple[list[dict], list[str]]:
+                pasted: list[dict] | None = None, extra_media: list[str] | None = None) -> tuple[list[dict], list[str]]:
     """-> (content blocks, notes to show). @ mentions first (see above); then dragged-in paths:
-    images among them are attached, every path stays in the text, unescaped and quoted."""
+    attach images and local media, keep dragged paths in the prompt."""
     cwd = cwd or os.getcwd()
-    text, file_blocks, images, notes = expand_mentions(line, cwd)
+    text, file_blocks, images, recordings, notes = expand_mentions(line, cwd)
+    recordings = [absolute_path(p, cwd) for p in extra_media or []] + recordings
     images = list(extra_images or []) + [p for p in images if p not in (extra_images or [])]
 
     def attach(path: str) -> None:
-        if Path(path).suffix.lower() in IMAGE_EXT and path not in images and os.path.isfile(path):
+        ext = Path(path).suffix.lower()
+        if ext in media.MEDIA_EXT and os.path.isfile(path):
+            recordings.append(path)
+        elif ext in IMAGE_EXT and path not in images and os.path.isfile(path):
             images.append(path)
             notes.append(f"🖼 {Path(path).name}")
 
-    def drag(m):
-        path = local_path(m, cwd)
-        if not os.path.exists(path):
-            return m.group()
-        attach(path)
-        return path if m.group() == path else f'"{path}"'
-
     def expand_line(line: str) -> str:
-        # A terminal may paste a Finder image as a URL or an unescaped path on its own line.
-        raw = line.strip()
-        if raw.startswith(("file:///", "file://localhost/")):
-            raw = urllib.parse.unquote(urllib.parse.urlsplit(raw).path)
-        if raw.startswith(("/", "~/")) and Path(raw).suffix.lower() in IMAGE_EXT:
-            path = os.path.expanduser(raw)
-            if os.path.isfile(path):
+        parts, end = [], 0
+        while m := _PATH.search(line, end):
+            parts.append(line[end:m.start()])
+            end = m.end()
+            path = local_path(m, cwd)
+            first = not parts[0].strip() and len(parts) == 1
+            if m.group(3) and (not os.path.exists(path) or (first and end < len(line))):
+                # Try a bare path pasted with spaces or immediately followed
+                # by a Chinese question. Resume scanning after that file.
+                raw = line[m.start():m.start() + 4096] if first else m.group()
+                for suffix in reversed(list(_ATTACHED_SUFFIX.finditer(raw))):
+                    candidate = absolute_path(re.sub(r"\\(.)", r"\1", raw[:suffix.end()]), cwd)
+                    if os.path.isfile(candidate):
+                        path, end = candidate, m.start() + suffix.end()
+                        break
+            if os.path.exists(path):
                 attach(path)
-                return line.replace(line.strip(), f'"{path}"' if " " in path else path, 1)
-        return _PATH.sub(drag, line)
+                parts.append(path if line[m.start():end] == path and " " not in path else f'"{path}"')
+            else:
+                parts.append(m.group())
+        return "".join(parts) + line[end:]
 
     text = "\n".join(expand_line(line) for line in text.split("\n"))
     for p in extra_images or []:
         notes.append(f"🖼 {Path(p).name}")
     if pasted:
         notes.append(f"🖼 剪贴板图片 × {len(pasted)}")
-    if not text.strip():
+    image_count = len(images) + len(pasted or [])
+    if image_count > media.IMAGE_LIMIT:
+        raise ValueError(f"每条消息最多 {media.IMAGE_LIMIT} 张图片，请分批发送")
+    if recordings and not text.strip():
+        text = "请结合时间戳概括所附媒体的内容和要点。"
+    elif not text.strip():
         text = "请看图片。" if images or pasted else "请看附上的内容。"
     blocks = [{"type": "text", "text": text}] + file_blocks + (pasted or []) + [image_block(p) for p in images]
+    if recordings:
+        added, report = media.media_blocks(list(dict.fromkeys(recordings)), image_count,
+                                           lambda msg: out(c(GRAY, "  " + msg)))
+        blocks.extend(added)
+        notes.extend(report)
     return blocks, notes
 
 
@@ -511,7 +551,8 @@ class Completer:
     """Tab completion of @ mentions and slash commands: `@src/ma<Tab>` completes
     the path, `@main<Tab>` searches the workspace by name (git-tracked files when in a repo)."""
 
-    COMMANDS = ["/help", "/new", "/sessions", "/resume", "/effort", "/img", "/paste", "/copy", "/browser", "/stats", "/exit"]
+    COMMANDS = ["/help", "/new", "/sessions", "/resume", "/effort", "/img", "/video", "/audio",
+                "/paste", "/copy", "/browser", "/stats", "/exit"]
 
     def __init__(self, cwd: str):
         self.cwd, self.index, self.t_index = cwd, [], 0.0
@@ -847,7 +888,7 @@ class Term:
         out(c(GRAY, f"  工作目录 {self.cwd} · 权限：{perm.get(self.a.permission, self.a.permission)}"))
         web = "web_fetch + 搜索" + (" + 浏览器（可登录，/browser off 关闭）" if self.browser else "（浏览器已关，/browser on 打开）")
         out(c(GRAY, f"  会话 {self.session.id} · 联网：{web}"))
-        out(c(GRAY, "  @文件 引用（Tab 补全）· 拖入文件 · Ctrl+V 粘贴文字或图片 · /copy 复制回答 · /help"))
+        out(c(GRAY, "  @文件（Tab 补全）· 拖入图片、视频或音频 · Ctrl+V 粘贴 · /copy 复制回答 · /help"))
         out(c(GRAY, "  Enter 发送 · Ctrl+J 换行 · Ctrl+C 取消输入或中断请求 · 空行 Ctrl+D 退出"))
 
     HELP = """引用本地文件（@，Tab 补全）：
@@ -858,7 +899,7 @@ class Term:
   @截图.png 这是什么？      图片：直接给模型看
   @ma<Tab>                 按文件名在工作目录里查找；@src/<Tab> 按路径补全
   相对路径从工作目录算起；也可以写绝对路径或 ~/…；邮箱里的 @ 不算。
-  拖入文件（不加 @）只把路径交给 agent，由它自己去读；拖入的图片会直接附上。
+  拖入图片直接附图，音视频在本机抽帧和转写语音。其他文件只传路径，加 @ 可附内容。
 联网：直接让它搜索 / 读网页；要登录的网站会弹出专用 Chrome 窗口（🔐 提示时在窗口里自己登录，密码不经过模型）。
 命令：
   /help                 本帮助
@@ -867,6 +908,8 @@ class Term:
   /resume [id|序号]     恢复会话（默认最近一个）
   /effort off|low|high|max   推理强度（off = 不思考，最快；high/max 更强更慢）
   /img <路径> [问题]     附上图片（路径里有空格时可加引号）
+  /video <路径> [问题]   分析抽样画面与语音转写（每条默认最多 8 帧，转写 1 小时）
+  /audio <路径> [问题]   分析本地语音转写、声音分类与电平，支持直接拖入或 @ 引用
   /paste [问题]          直接发送剪贴板图片和问题（截图用 Ctrl+Shift+Cmd+4）
   /copy                 复制本次会话最近的回答
   /browser on|off       浏览器工具开关（可登录的 Chrome 窗口；关掉后每个新会话的提示少约 740 token）
@@ -940,27 +983,31 @@ Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
                 out(c(GREEN, "已复制最近的回答。"))
             else:
                 out("本次会话还没有可复制的回答。")
-        elif cmd in ("/img", "/paste"):
-            if cmd == "/paste":
-                _, images = read_clipboard()
-                if not images:
-                    out(c(RED, "剪贴板里没有图片。"))
-                    return True
-                self.send(rest, pasted=images)
+        elif cmd == "/paste":
+            _, images = read_clipboard()
+            if not images:
+                out(c(RED, "剪贴板里没有图片。"))
+                return True
+            self.send(rest, pasted=images)
+        elif cmd in ("/img", "/audio", "/video"):
+            m = _FILE_ARG.match(rest)
+            path = local_path(m, self.cwd) if m else None
+            if not path or not os.path.isfile(path):
+                out(c(RED, f"找不到文件。用法：{cmd} <路径> [问题]"))
+                return True
+            question = rest[m.end():].lstrip()
+            if cmd == "/img":
+                self.send(question, [path])
             else:
-                m = _IMG_ARG.match(rest)
-                path = local_path(m, self.cwd) if m else None
-                if not path or not os.path.isfile(path):
-                    out(c(RED, "找不到图片。用法：/img <路径> [问题]"))
-                    return True
-                self.send(rest[m.end():].lstrip(), [path])
+                self.send(question, media_paths=[path])
         else:
             return False
         return True
 
-    def send(self, text: str, images: list[str] | None = None, *, pasted: list[dict] | None = None) -> None:
+    def send(self, text: str, images: list[str] | None = None, *, pasted: list[dict] | None = None,
+             media_paths: list[str] | None = None) -> None:
         try:
-            blocks, notes = build_input(text, images, cwd=self.cwd, pasted=pasted)
+            blocks, notes = build_input(text, images, cwd=self.cwd, pasted=pasted, extra_media=media_paths)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             out(c(RED, f"✗ 无法准备输入，未发送：{e}"))
             return
@@ -1030,6 +1077,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="dsv41", description="DeepSeek Harness terminal agent on the local DeepSeek-V4.1-Flash")
     ap.add_argument("-p", "--prompt", action="append", help="run this prompt (repeatable) and exit")
     ap.add_argument("--image", action="append", default=[], help="attach an image to the first --prompt")
+    ap.add_argument("--media", "--video", "--audio", action="append", default=[], metavar="FILE",
+                    help="attach a local video or audio file to the first prompt (repeatable, default: summarize)")
     ap.add_argument("--resume", nargs="?", const="last", help="resume a session of this directory (id, or the last one)")
     ap.add_argument("--effort", choices=EFFORTS, default=os.environ.get("DSV41_EFFORT", "low"))
     ap.add_argument("--context", type=int, default=int(os.environ.get("DSV41_CONTEXT", 262144)))
@@ -1042,6 +1091,8 @@ def main(argv=None) -> int:
     ap.add_argument("--base-url", default=os.environ.get("DEEPSEEK_BASE_URL", "http://127.0.0.1:8000"))
     ap.add_argument("--home", default=os.environ.get("DSH_HOME", str(DEFAULT_HOME)))
     a = ap.parse_args(argv)
+    if (a.image or a.media) and not a.prompt:
+        a.prompt = [""]
 
     if not server_ok(a.base_url):
         print(f"本地模型服务 {a.base_url} 没有响应。先运行：dsv41 serve", file=sys.stderr)
@@ -1062,7 +1113,12 @@ def main(argv=None) -> int:
     try:
         if a.prompt:
             for i, p in enumerate(a.prompt):
-                blocks, notes = build_input(p, a.image if i == 0 else None, cwd=t.cwd)
+                try:
+                    blocks, notes = build_input(p, a.image if i == 0 else None, cwd=t.cwd,
+                                                extra_media=a.media if i == 0 else None)
+                except (OSError, ValueError, subprocess.SubprocessError) as e:
+                    print(f"无法准备输入，未发送：{e}", file=sys.stderr)
+                    return 2
                 for n in notes:
                     out(c(GRAY, "  " + n))
                 t.ask(blocks)

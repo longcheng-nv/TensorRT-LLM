@@ -3,6 +3,8 @@
 #
 #   dsv41 [--effort E]        terminal agent in the current directory (starts the model server if needed)
 #   dsv41 -p "question"       one prompt, then exit            (all chat options: dsv41 chat --help)
+#   dsv41 --video FILE -p "question"    local frames + speech (--audio or --media also accepted)
+#   dsv41 media-install       install local speech recognition (whisper.cpp, model and VAD)
 #   dsv41 --resume            continue the last session of this directory
 #   dsv41 web [--effort E]    DeepSeek Harness browser UI (http://127.0.0.1:3080), Minimal agent by default
 #   dsv41 serve [--lossless] [--cache-gb N] [--effort E]   start only the model server (background)
@@ -42,6 +44,7 @@ PY_DSH="$DSH_ROOT/venv/bin/python"
 mkdir -p "$RUN"
 
 export DSH_HOME="${DSH_HOME:-$DSH_ROOT/home}"
+export DSV41_MEDIA_DIR="${DSV41_MEDIA_DIR:-$DSH_ROOT/media}"
 export DEEPSEEK_BASE_URL="$BASE"
 export DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY_LOCAL:-local}"   # the local server ignores it; the harness wants one
 export DSH_TELEMETRY_MODE=DISABLED
@@ -213,6 +216,7 @@ case "$cmd" in
   stop)    stop_server ;;
   restart) stop_server || true; DSV41_MODE_EXPLICIT=1 start_server "$@" ;;
   status)  status ;;
+  media-install) exec bash "$HARNESS/install_media.sh" "$DSV41_MEDIA_DIR" ;;
   log|logs) exec tail -n 50 -f "$RUN/server.log" ;;
   test)    start_server; export DSV41_SERVER_MODE="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"; exec "$PY_DSH" "$HARNESS/test_dsv41_harness.py" "$@" ;;
   help|-h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self" ;;

@@ -17,6 +17,7 @@
 #   DSV41_ROOT=~/Models        install root            DSV41_WORKERS=6     converter workers
 #   DSV41_SKIP_MODEL=1         code + environments only (no 338 GB model)
 #   DSV41_SKIP_TEST=1          no acceptance test at the end
+#   DSV41_INSTALL_MEDIA=1      install local audio analysis (requires FFmpeg and CMake)
 #   DSV41_USE_PROXY=1          keep HTTP(S)_PROXY for the model download (default: direct, the
 #                              proxy here throttles to ~9 MB/s)
 #   DSV41_ALLOW_BATTERY=1      convert on battery (closing the lid then stops it)
@@ -127,6 +128,9 @@ if [ -z "${DSV41_NO_LINK:-}" ]; then
   fi
   ok "命令：~/.local/bin/dsv41 → ${HARNESS}/dsv41"
 fi
+if [ "${DSV41_INSTALL_MEDIA:-0}" = 1 ]; then
+  bash "$HARNESS/install_media.sh" "${DSV41_MEDIA_DIR:-$DSH_ROOT/media}"
+fi
 
 # ------------------------------------------------------------------------------ 6. model
 step "6/7 模型（DeepSeek-V4.1-Flash → ${MODEL}）"
@@ -172,6 +176,7 @@ cat <<EOF
 $(printf '\033[1;32m')部署完成。$(printf '\033[0m')在任意目录打开终端：
   dsv41                 终端 agent（当前目录；需要时自动在后台启动模型服务）
   dsv41 -p "问题"        问一句就退出
+  dsv41 media-install   安装可选的本机语音识别和声音分类组件
   dsv41 web             浏览器界面（默认 Minimal agent，可拖图片）
   dsv41 status | stop   查看 / 停止模型服务
   dsv41 test            完整验收（约 8 分钟）

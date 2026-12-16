@@ -7,6 +7,8 @@
 ```
 dsv41 [--effort E]        终端 agent（当前目录）；需要时自动启动模型服务
 dsv41 -p "问题"            只问一句就退出（可重复 -p；--image 图片 附图）
+dsv41 --video 文件 -p "问题"  分析本地画面与声音。也可用 --audio 或 --media
+dsv41 media-install       安装可选的本机语音识别和声音分类组件
 dsv41 --resume            继续本目录最近一次会话
 dsv41 web [--effort E]    浏览器界面（默认 Minimal agent，可拖图片）；会自动打开浏览器，
                           地址是终端里打印的 http://127.0.0.1:3080/?token=…（需要带 token 访问）
@@ -61,16 +63,17 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 
 - **直接输入问题。** 回答是边生成边显示的：灰字是思考，白字是回答，青色 `⚙ bash: …` 是 agent 执行的命令，`│` 后面是命令输出。
 - **拖文件进来。** 从 Finder 把文件拖进 Terminal 窗口，会插入路径（空格转义成 `\ `，或者带引号），`dsv41` 都能识别：
-  - 图片（png/jpg/gif/webp/heic…）会作为图片附上，模型能直接看到；
-  - 其他文件只把路径整理好留在文字里，agent 会用 bash 自己去读；
+  - 图片（png/jpg/gif/webp/heic…）会作为图片附上，模型能直接看到。
+  - 视频和音频会在本机抽帧、转写和分析声音，详见下方的“视频和音频”。
+  - 其他文件只把路径整理好留在文字里，agent 可用 bash 自己去读。
   - 同一行可以拖多个文件，再接着写问题。
 - **用 `@` 引用文件。** 语法沿用 DeepSeek Harness 的：`@path`，路径有空格时写 `@"path"`，相对路径从工作目录算起。引用的内容会随问题一起发给模型，省掉 agent 再读一次文件的那一步（在约 10 tok/s 下大约省 5–10 s）。
   - **补全：** 按 Tab。`@ma<Tab>` 按文件名在工作目录里查找（Git 仓库里包括已跟踪文件和未忽略的新文件），`@src/<Tab>` 按路径补全。
   - **文本文件：** 内容内联，超过约 48 KB 只附开头（`DSV41_MENTION_MAX_BYTES` 可调）；`@file.py:40-80` 只附这几行。带空格的路径也可以写成 `@"示例 目录/文件.txt":2-4`。
   - **目录：** `@src/` 附上两层目录树。
   - **图片：** `@shot.png` 直接给模型看。
-  - **二进制文件：** 只传路径。
-  - **和拖入的区别：** 拖入文件时不加 `@`，只把路径交给 agent，由它自己决定读不读、读哪部分。
+  - **视频和音频** 支持 `@demo.mov` 和 `@"项目 会议.m4a"`，处理方式和拖入相同。
+  - **其他二进制文件** 只传路径。
 - **粘贴图片。** 用 `Ctrl+Shift+Cmd+4` 截图到剪贴板，或从预览、网页复制图片，然后在 `dsv41>` 按 **Ctrl+V**。看到 `[图片 1]` 后继续写问题，按 Enter 一起发出。可以重复复制和粘贴来添加多张图片。Ctrl+C 会连同草稿一起取消。Cmd+V 由终端处理，只有图片时可能不会向程序发送任何按键。
   - 支持剪贴板 PNG、JPEG、TIFF。也可在 Finder 中选一张或多张本地图片，按 Cmd+C，再回终端按 Ctrl+V。非图片文件会插入路径。终端粘贴的完整图片路径（含空格）或本地 `file://` 地址也可以单独放一行。
   - 也可以输入 `/paste 这个报错是什么意思？` 直接发送剪贴板里的图片。只有文字时会提示没有图片。这个命令在按 Enter 时读取剪贴板，Ctrl+V 在按键时就保存图片内容。图片不会写入输入历史，发送后仍会随会话保存。
@@ -86,7 +89,38 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
   - 默认只能**写**启动时所在的目录和 `/tmp`，这是 macOS 沙箱（Seatbelt）强制的；**读**不受限制。
   - 想让它改别处的文件，就到那个目录里启动 `dsv41`；确实需要不受限制时用 `dsv41 --full-access`；只想让它看不想让它改，用 `--read-only`。
 - **审批。** 需要授权时，在提示后单独回答 `y`、`yes` 或 `是`。直接按回车或 Ctrl+C 会拒绝。非交互输入自动拒绝审批。
-- **命令：** `/help` `/new` `/sessions` `/resume [序号|id]` `/effort off|low|high|max` `/img <路径> [问题]` `/paste [问题]` `/copy` `/stats` `/exit`。
+- **命令：** `/help` `/new` `/sessions` `/resume [序号|id]` `/effort off|low|high|max` `/img <路径> [问题]` `/video <路径> [问题]` `/audio <路径> [问题]` `/paste [问题]` `/copy` `/stats` `/exit`。
+
+### 视频和音频
+
+在 **`dsv41>` 终端** 中，从 Finder 拖入本地文件，或在 Finder 按 Cmd+C，回终端按 **Ctrl+V** 插入路径。可继续编辑，按 Enter 才读取文件。支持同时附多份素材和图片。常用格式包括 MP4、MOV、MKV、WebM、M4A、MP3、WAV、FLAC、OGG、Opus 和 AIFF。带空格的完整路径或本地 `file:///` 地址可以单独占一行。
+
+```text
+/video "演示 1.mov" 根据画面和旁白，列出每步操作及大致时间
+/audio "周会.m4a" 整理决定、负责人和截止时间，注明对应时间段
+@片段.mp4 @录音.wav 两份材料的表述是否一致？
+```
+
+也可直接在 shell 运行。文件参数可重复，只附给第一条问题。省略 `-p` 时默认概括内容。
+
+```sh
+dsv41 --audio "周会.m4a" -p "请提取待办"
+dsv41 --video "演示 1.mov" --image 参考.png -p "检查最终画面和参考图的差异"
+```
+
+**新机安装**需要 Xcode 命令行工具、CMake 和带 ffprobe 的 FFmpeg（建议 6.1 以上）。装好 dsv41 后执行 `dsv41 media-install`，也可在首次运行 `install.sh` 时设置 `DSV41_INSTALL_MEDIA=1`。安装器校验下载的 SHA-256，在 `~/Models/dsh/media` 下构建 whisper.cpp 和 Apple SoundAnalysis 辅助程序，安装 Whisper large-v3-turbo Q5_0（约 547 MiB）及 Silero VAD。可用 `DSV41_MEDIA_DIR` 指定安装和运行目录。视频抽帧只需要 FFmpeg 和 ffprobe。
+
+**模型能看到的内容**包括抽样图片、时间戳、第一条音轨的转写、单声道电平和声音分类结果。模型没有直接接收连续视频或原始波形。短暂动作可能漏掉，转写可能听错人名，声音分类是 2 秒窗口的估计，不能据此精确定位声音起止或确认说话人身份。若音轨处理失败，视频保留画面并提示，纯音频会停止发送。解析在本机进行，临时 WAV 和识别文件会在处理完各段后删除。发送后的图片和转写会随本地会话保存。
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `DSV41_VIDEO_FRAMES` | 8 | 每条消息的视频帧总上限。按时长均匀采样，未知时长取首帧。每帧长边最多 768 像素，连同其他图片最多 20 张 |
+| `DSV41_AUDIO_SECONDS` | 3600 | 每条消息的音频处理秒数，在有音轨的文件间均分。设为 0 时可只看视频画面 |
+| `DSV41_TRANSCRIPT_CHARS` | 48000 | 含时间戳的转写字符上限，在音轨间均分。超限会提示 |
+| `DSV41_WHISPER_LANG` | auto | 自动检测语种，也可指定 `zh` 或 `en` |
+| `DSV41_SOUND_EVENTS` | 1 | 用系统 SoundAnalysis 分类声音，每份素材最多列出 32 段。设为 0 关闭分类 |
+
+处理长录音时每 10 分钟分一段，按 Ctrl+C 可取消。看完视频后可用 `/new` 开始新会话，避免后续问题重复处理图片。此功能仅接入终端，Web UI 和推理 API 的输入格式保持原样。
 
 ### 推理强度（`--effort` / `/effort`）
 
