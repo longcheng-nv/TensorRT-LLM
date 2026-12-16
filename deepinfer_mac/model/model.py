@@ -1496,8 +1496,6 @@ class Transformer:
     def forward_mk(self, st: SeqState, token: int):
         """Single-token decode with the fused kernels of mk.py. Same state updates and math as
         forward(st, [token]) (up to fp32 summation order); returns logits [1, vocab]."""
-        from . import mk
-
         a = self.a
         start = st.pos
         positions = mx.arange(start, start + 1)
