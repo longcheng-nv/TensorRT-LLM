@@ -14,7 +14,6 @@ SUMMARY="$LOGS/summary.txt"
 : > "$SUMMARY" || exit 1
 export DSV41_API_RESULTS="$LOGS/results.jsonl"
 export DSV41_OFFLINE_RESULTS="$LOGS/offline_prompts_results.json"
-export SO_THINK_MAX_TOKENS=${SO_THINK_MAX_TOKENS:-3000}
 
 record() { printf '%-6s %-22s %s\n' "$1" "$2" "$3" | tee -a "$SUMMARY"; }
 run_step() {

@@ -1,6 +1,8 @@
 """DeepInfer's official structured-output oracle (examples/_structured_output.py) run through the Mac
 engine's Python API: regex, JSON-schema and EBNF constraints on adversarial prompts that beg for
-free-form text, at temperature 0. The grammar must win, the final token must be EOS (finish 'stop').
+free-form text, at temperature 0. The additional thinking cases use the 1214 model card's
+temperature 1 and top_p 1 with seed 1214. Set SO_THINK_TEMPERATURE=0 to probe greedy reasoning.
+The grammar must win and the final token must be EOS (finish 'stop').
 
 Run from anywhere:
   env -u HTTP_PROXY -u HTTPS_PROXY ~/Models/DeepInfer-Mac/.venv/bin/python \
@@ -56,6 +58,9 @@ def main() -> int:
     ap.add_argument("--cache-gb", type=float, default=10.0)
     ap.add_argument("--thinking", action="store_true", help="also run each case in thinking mode (grammar triggers after </think>)")
     a = ap.parse_args()
+    # Greedy reasoning on the poem prompt can exhaust even 8192 tokens before the trigger.
+    think_max = int(os.environ.get("SO_THINK_MAX_TOKENS", "8192"))
+    think_temp = float(os.environ.get("SO_THINK_TEMPERATURE", "1.0"))
     llm = LLM(a.model, expert_cache_gb=a.cache_gb)
     ok = True
     modes = [False, True] if a.thinking else [False]
@@ -66,22 +71,26 @@ def main() -> int:
             ids, _ = llm.chat_prompt([{"role": "user", "content": prompt}], thinking=thinking, **({"reasoning_effort": "low"} if thinking else {}))
             if thinking:
                 so_args["trigger_token_ids"] = [THINK_END_ID]
-            think_max = int(os.environ.get("SO_THINK_MAX_TOKENS", "512"))
-            sp = SamplingParams(temperature=0, max_tokens=think_max if thinking else 128, so_args=so_args)
+            sp = SamplingParams(temperature=think_temp if thinking else 0, top_p=1.0, seed=1214,
+                                max_tokens=think_max if thinking else 128, so_args=so_args)
             t0 = time.perf_counter()
             out = list(llm.stream(ids, sp))
             dt = time.perf_counter() - t0
             toks = [o.token_id for o in out]
             finished_stop = bool(toks) and toks[-1] == EOS_ID
             body = toks[:-1] if finished_stop else toks
-            text_all = llm.tokenizer.decode(body, skip_special_tokens=False)
-            text = text_all.split("</think>")[-1] if thinking else text_all
+            triggered = not thinking or THINK_END_ID in body
+            if thinking:
+                # Never dump an unfinished reasoning trace to the validation log.
+                body = body[body.index(THINK_END_ID) + 1:] if triggered else []
+            text = llm.tokenizer.decode(body, skip_special_tokens=False)
             good, how = check(kind, so["schema"], text)
             # the official oracle requires a final EOS; a grammar that completed but did not emit EOS is a failure
-            passed = good and finished_stop
+            passed = triggered and good and finished_stop
             ok &= passed
             print(f"{'PASS' if passed else 'FAIL'} [{'thinking' if thinking else 'chat'}] SO {kind}: {text!r} | {how}={good} final_eos={finished_stop} "
-                  f"tokens={len(out)} {dt:.1f}s stats={json.dumps(llm.last_stats)}")
+                  f"triggered={triggered} tokens={len(out)}/{sp.max_tokens} temperature={sp.temperature} seed={sp.seed} "
+                  f"{dt:.1f}s stats={json.dumps(llm.last_stats)}", flush=True)
             llm.reset()
     print("STRUCTURED OUTPUT", "PASS" if ok else "FAIL")
     return 0 if ok else 1
