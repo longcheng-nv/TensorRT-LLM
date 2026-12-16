@@ -6,6 +6,7 @@ import fcntl
 import os
 import re
 import readline  # Initialize libedit before prompt_toolkit puts the terminal in raw mode.
+import subprocess
 import sys
 import termios
 from pathlib import Path
@@ -19,6 +20,7 @@ from prompt_toolkit.filters import Condition, has_focus, has_selection
 from prompt_toolkit.history import DummyHistory, History
 from prompt_toolkit.input.typeahead import clear_typeahead
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.output import ColorDepth
 from wcwidth import grapheme_boundary_before, iter_graphemes
 
@@ -84,7 +86,7 @@ def align_cursor(buf):
             buf.cursor_position = start + len(next(iter_graphemes(buf.text, start)))
 
 
-def editing_keys():
+def editing_keys(editor):
     keys = KeyBindings()
     focused = has_focus(DEFAULT_BUFFER)
     editing = focused & ~has_selection
@@ -103,9 +105,45 @@ def editing_keys():
         buf = event.current_buffer
         buf.cursor_position += len(next(iter_graphemes(buf.text, buf.cursor_position), ""))
 
+    @keys.add("s-left", filter=focused)
+    @keys.add("s-right", filter=focused)
+    def select(event):
+        buf = event.current_buffer
+        if buf.selection_state is None:
+            buf.start_selection()
+            buf.selection_state.enter_shift_mode()
+        move = left if event.key_sequence[0].key == Keys.ShiftLeft else right
+        move(event)
+        if buf.cursor_position == buf.selection_state.original_cursor_position:
+            buf.exit_selection()
+
+    @keys.add(Keys.BracketedPaste, filter=focused)
+    @keys.add("c-v", filter=focused)
+    def paste(event):
+        editor.notice = ""
+        if event.key_sequence[0].key == Keys.BracketedPaste:
+            text = event.data
+        else:
+            try:
+                text, images = editor.read_clipboard()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                editor.notice = "读取剪贴板失败"
+                return
+            editor.images.extend(images)
+            if not text and not images:
+                editor.notice = "无可粘贴内容"
+        if text:
+            buf = event.current_buffer
+            if buf.selection_state:
+                buf.cut_selection()
+            buf.insert_text(text.replace("\r\n", "\n").replace("\r", "\n"))
+
     @keys.add("backspace", filter=editing)
     def backspace(event):
         buf = event.current_buffer
+        if not buf.cursor_position and editor.images:
+            editor.images.pop()
+            return
         buf.delete_before_cursor(buf.cursor_position - grapheme_boundary_before(buf.text, buf.cursor_position))
 
     @keys.add("c-d", filter=editing & Condition(lambda: bool(get_app().current_buffer.text)))
@@ -135,16 +173,34 @@ def editing_keys():
     return keys
 
 
-def make_editor(history_path: Path, matches, color: bool) -> PromptSession:
-    session = PromptSession(
-        [("bold ansicyan" if color else "", "dsv41> ")],
-        multiline=True, prompt_continuation=lambda width, line, wrap: "" if wrap else "... ",
-        key_bindings=editing_keys(), history=PromptHistory(history_path),
-        completer=PromptCompleter(matches), complete_while_typing=False, complete_in_thread=True,
-        color_depth=None if color else ColorDepth.DEPTH_1_BIT, cursor=CursorShape.BEAM,
-    )
-    session.default_buffer.on_cursor_position_changed += align_cursor
-    return session
+class Editor:
+    """Keep clipboard images attached to one draft, outside the text and its history."""
+
+    def __init__(self, history_path: Path, matches, color: bool, read_clipboard):
+        self.read_clipboard = read_clipboard
+        self.images: list[dict] = []
+        self.notice = ""
+        self.style = "bold ansicyan" if color else ""
+        self.session = PromptSession(
+            self.message, multiline=True, prompt_continuation=lambda width, line, wrap: "" if wrap else "... ",
+            key_bindings=editing_keys(self), history=PromptHistory(history_path),
+            completer=PromptCompleter(matches), complete_while_typing=False, complete_in_thread=True,
+            color_depth=None if color else ColorDepth.DEPTH_1_BIT, cursor=CursorShape.BEAM,
+        )
+        self.session.default_buffer.on_cursor_position_changed += align_cursor
+
+    def message(self):
+        info = f"[图片 {len(self.images)}] " if self.images else ""
+        if self.notice:
+            info += f"[{self.notice}] "
+        return [(self.style, "dsv41> " + info)]
+
+    def read(self) -> tuple[str, list[dict]]:
+        try:
+            return self.session.prompt(), self.images
+        finally:
+            self.images = []
+            self.notice = ""
 
 
 def approve() -> bool:

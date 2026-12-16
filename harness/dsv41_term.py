@@ -8,7 +8,8 @@ terminal front end: line input, dragged-in files, live output, approvals, sessio
 
   * Type a request. Drag files from Finder into the Terminal window: image paths are attached as
     images (the model sees them), every path is also kept in the text so the agent can use it.
-  * /paste attaches the image on the clipboard (e.g. a Ctrl+Shift+Cmd+4 screenshot).
+  * Ctrl+V pastes text or adds clipboard images to the draft. /paste sends images with a question.
+  * /copy copies the last answer to the Mac clipboard.
   * The agent works in the directory dsv41 was started from: the macOS sandbox confines its writes
     to that directory and /tmp (reads are unrestricted). --full-access lifts the confinement.
   * Ctrl+C stops the current request (the harness restarts and the session is restored).
@@ -31,6 +32,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -299,16 +301,24 @@ def image_block(path: str) -> dict:
     return {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": mime}
 
 
-def clipboard_image() -> str | None:
-    """Save the clipboard image (PNG) to a temp file; None when the clipboard holds no image."""
-    dst = Path(tempfile.gettempdir()) / f"dsv41-clipboard-{int(time.time())}.png"
-    script = (
-        'set f to POSIX file "%s"\n'
-        "try\n set d to (the clipboard as «class PNGf»)\non error\n return \"none\"\nend try\n"
-        "set h to open for access f with write permission\nset eof of h to 0\nwrite d to h\nclose access h\nreturn \"ok\""
-    ) % dst
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
-    return str(dst) if r.stdout.strip() == "ok" and dst.exists() else None
+def read_clipboard() -> tuple[str, list[dict]]:
+    """Snapshot image bytes now, not when the user eventually submits the draft."""
+    raw = subprocess.check_output(
+        ["osascript", "-l", "JavaScript", HERE / "dsv41_clipboard.js"], stderr=subprocess.PIPE, timeout=10,
+    )
+    text, images = [], []
+    for item in json.loads(raw):
+        if "path" in item:
+            path = Path(item["path"])
+            if path.suffix.lower() in IMAGE_EXT and path.is_file():
+                images.append(image_block(str(path)))
+            else:
+                text.append(re.sub(r"""([\s'"\\])""", r"\\\1", str(path)))
+        elif item.get("type") == "image":
+            images.append(item)
+        elif "text" in item:
+            text.append(item["text"])
+    return "\n".join(text), images
 
 
 # ------------------------------------------------------------------------------ @ mentions
@@ -454,28 +464,46 @@ def expand_mentions(line: str, cwd: str) -> tuple[str, list[dict], list[str], li
     return "".join(out), blocks, images, notes
 
 
-def build_input(line: str, extra_images: list[str] | None = None, cwd: str | None = None) -> tuple[list[dict], list[str]]:
+def build_input(line: str, extra_images: list[str] | None = None, cwd: str | None = None,
+                pasted: list[dict] | None = None) -> tuple[list[dict], list[str]]:
     """-> (content blocks, notes to show). @ mentions first (see above); then dragged-in paths:
     images among them are attached, every path stays in the text, unescaped and quoted."""
     cwd = cwd or os.getcwd()
     text, file_blocks, images, notes = expand_mentions(line, cwd)
     images = list(extra_images or []) + [p for p in images if p not in (extra_images or [])]
 
+    def attach(path: str) -> None:
+        if Path(path).suffix.lower() in IMAGE_EXT and path not in images and os.path.isfile(path):
+            images.append(path)
+            notes.append(f"🖼 {Path(path).name}")
+
     def drag(m):
         path = local_path(m, cwd)
         if not os.path.exists(path):
             return m.group()
-        if Path(path).is_file() and Path(path).suffix.lower() in IMAGE_EXT and path not in images:
-            images.append(path)
-            notes.append(f"🖼 {Path(path).name}")
+        attach(path)
         return path if m.group() == path else f'"{path}"'
 
-    text = _PATH.sub(drag, text)
+    def expand_line(line: str) -> str:
+        # A terminal may paste a Finder image as a URL or an unescaped path on its own line.
+        raw = line.strip()
+        if raw.startswith(("file:///", "file://localhost/")):
+            raw = urllib.parse.unquote(urllib.parse.urlsplit(raw).path)
+        if raw.startswith(("/", "~/")) and Path(raw).suffix.lower() in IMAGE_EXT:
+            path = os.path.expanduser(raw)
+            if os.path.isfile(path):
+                attach(path)
+                return line.replace(line.strip(), f'"{path}"' if " " in path else path, 1)
+        return _PATH.sub(drag, line)
+
+    text = "\n".join(expand_line(line) for line in text.split("\n"))
     for p in extra_images or []:
         notes.append(f"🖼 {Path(p).name}")
+    if pasted:
+        notes.append(f"🖼 剪贴板图片 × {len(pasted)}")
     if not text.strip():
-        text = "请看这张图片。" if images else "请看附上的内容。"
-    blocks = [{"type": "text", "text": text}] + file_blocks + [image_block(p) for p in images]
+        text = "请看图片。" if images or pasted else "请看附上的内容。"
+    blocks = [{"type": "text", "text": text}] + file_blocks + (pasted or []) + [image_block(p) for p in images]
     return blocks, notes
 
 
@@ -483,7 +511,7 @@ class Completer:
     """Tab completion of @ mentions and slash commands: `@src/ma<Tab>` completes
     the path, `@main<Tab>` searches the workspace by name (git-tracked files when in a repo)."""
 
-    COMMANDS = ["/help", "/new", "/sessions", "/resume", "/effort", "/img", "/paste", "/browser", "/stats", "/exit"]
+    COMMANDS = ["/help", "/new", "/sessions", "/resume", "/effort", "/img", "/paste", "/copy", "/browser", "/stats", "/exit"]
 
     def __init__(self, cwd: str):
         self.cwd, self.index, self.t_index = cwd, [], 0.0
@@ -583,6 +611,7 @@ class Term:
         self.cwd = str(Path.cwd().resolve())
         self.h = None
         self.session = None
+        self.last_answer: str | None = None
         self.live = Live(self.base, thinking=self.effort != "off", enabled=TTY)
         self.approver: threading.Thread | None = None
         self.cut_off = False  # the last step stopped at the output cap: tell the model with the next prompt
@@ -818,7 +847,7 @@ class Term:
         out(c(GRAY, f"  工作目录 {self.cwd} · 权限：{perm.get(self.a.permission, self.a.permission)}"))
         web = "web_fetch + 搜索" + (" + 浏览器（可登录，/browser off 关闭）" if self.browser else "（浏览器已关，/browser on 打开）")
         out(c(GRAY, f"  会话 {self.session.id} · 联网：{web}"))
-        out(c(GRAY, "  @文件 引用（Tab 补全）· 拖入文件附上路径或图片 · /paste 贴剪贴板图片 · /help"))
+        out(c(GRAY, "  @文件 引用（Tab 补全）· 拖入文件 · Ctrl+V 粘贴文字或图片 · /copy 复制回答 · /help"))
         out(c(GRAY, "  Enter 发送 · Ctrl+J 换行 · Ctrl+C 取消输入或中断请求 · 空行 Ctrl+D 退出"))
 
     HELP = """引用本地文件（@，Tab 补全）：
@@ -838,11 +867,13 @@ class Term:
   /resume [id|序号]     恢复会话（默认最近一个）
   /effort off|low|high|max   推理强度（off = 不思考，最快；high/max 更强更慢）
   /img <路径> [问题]     附上图片（路径里有空格时可加引号）
-  /paste [问题]          附上剪贴板里的图片（截图用 Ctrl+Shift+Cmd+4）
+  /paste [问题]          直接发送剪贴板图片和问题（截图用 Ctrl+Shift+Cmd+4）
+  /copy                 复制本次会话最近的回答
   /browser on|off       浏览器工具开关（可登录的 Chrome 窗口；关掉后每个新会话的提示少约 740 token）
   /stats                服务端上一次请求的统计
   /exit                 退出（或 Ctrl+D）
 编辑：Backspace 向左删，Fn+Delete 向右删。↑/↓ 在行间移动或翻历史，Ctrl+R 搜索历史。
+粘贴：Cmd+V 粘贴文本。Ctrl+V 可粘贴文字、截图和 Finder 图片，可连续加图，草稿开头按退格移除最后一张。
 多行：Ctrl+J、Esc 后按 Enter 或行尾单个 \\ 加 Enter 换行。粘贴后可继续编辑，Enter 发送。
 Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
 
@@ -856,6 +887,7 @@ Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
             out(self.HELP)
         elif cmd == "/new":
             self.session = self.h.start_session()
+            self.last_answer = None
             out(c(GREEN, f"新会话 {self.session.id}"))
         elif cmd == "/sessions":
             rows = self._sessions()[:20]
@@ -877,6 +909,7 @@ Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
             elif rest:
                 sid = rest
             self.close()
+            self.last_answer = None
             self.start(resume=sid)
             out(c(GREEN, f"已恢复会话 {sid}"))
         elif cmd == "/effort":
@@ -900,13 +933,20 @@ Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
                     out(f"{path}: {json.dumps(js, ensure_ascii=False)}")
                 except Exception as e:  # noqa: BLE001
                     out(f"{path}: {e}")
+        elif cmd == "/copy":
+            if self.last_answer:
+                subprocess.run(["pbcopy"], input=self.last_answer.encode(), check=True, timeout=5,
+                               env={**os.environ, "LC_ALL": "en_US.UTF-8"})
+                out(c(GREEN, "已复制最近的回答。"))
+            else:
+                out("本次会话还没有可复制的回答。")
         elif cmd in ("/img", "/paste"):
             if cmd == "/paste":
-                img = clipboard_image()
-                if not img:
+                _, images = read_clipboard()
+                if not images:
                     out(c(RED, "剪贴板里没有图片。"))
                     return True
-                self.send(rest, [img])
+                self.send(rest, pasted=images)
             else:
                 m = _IMG_ARG.match(rest)
                 path = local_path(m, self.cwd) if m else None
@@ -918,16 +958,16 @@ Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
             return False
         return True
 
-    def send(self, text: str, images: list[str] | None = None) -> None:
+    def send(self, text: str, images: list[str] | None = None, *, pasted: list[dict] | None = None) -> None:
         try:
-            blocks, notes = build_input(text, images, cwd=self.cwd)
+            blocks, notes = build_input(text, images, cwd=self.cwd, pasted=pasted)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             out(c(RED, f"✗ 无法准备输入，未发送：{e}"))
             return
         for n in notes:
             out(c(GRAY, "  " + n))
         try:
-            self.ask(blocks)
+            self.last_answer = self.ask(blocks)
         except KeyboardInterrupt:
             self.live.stop()
             out(c(YELLOW, "\n⏹ 已中断。重启 harness 并恢复会话…"))
@@ -948,14 +988,12 @@ Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
         return "\n".join(lines)
 
     def repl(self) -> None:
-        editor = terminal_input()
-        read = self.read_plain
-        if editor is not None:
-            read = editor.make_editor(self.home.parent / "repl_history", Completer(self.cwd).matches, TTY).prompt
+        ui = terminal_input()
+        editor = ui.Editor(self.home.parent / "repl_history", Completer(self.cwd).matches, TTY, read_clipboard) if ui else None
         self.banner()
         while True:
             try:
-                line = read()
+                line, images = editor.read() if editor else (self.read_plain(), [])
             except KeyboardInterrupt:
                 out("")
                 continue
@@ -963,12 +1001,12 @@ Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
                 out("")
                 return
             stripped = line.strip()
-            if not stripped:
+            if not stripped and not images:
                 continue
             try:
-                if "\n" not in line and stripped.startswith("/") and self.command(stripped):
+                if not images and "\n" not in line and stripped.startswith("/") and self.command(stripped):
                     continue
-                self.send(line)
+                self.send(line, pasted=images)
             except EOFError:
                 return
             except KeyboardInterrupt:

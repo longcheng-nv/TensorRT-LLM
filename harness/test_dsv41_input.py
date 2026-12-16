@@ -1,6 +1,7 @@
 """Offline tests of prompt handling, using temporary files only."""
 
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -47,6 +48,37 @@ class InputTests(unittest.TestCase):
         t.ask.assert_not_called()
         term.Term.send(t, "正常输入")
         t.ask.assert_called_once()
+
+    def test_pasted_image_paths(self):
+        image = self.ws / "a #1 中文.jpg"
+        image.write_bytes(b"test")
+        for name in (str(image), image.as_uri()):
+            with self.subTest(name=name):
+                blocks, _ = term.build_input(f"看这张图\n{name}\n", cwd=self.cwd)
+                self.assertEqual(blocks[0]["text"], f'看这张图\n"{image}"\n')
+                self.assertEqual(blocks[1]["type"], "image")
+
+    def test_mixed_finder_clipboard(self):
+        a, b, c = [self.ws / name for name in ("a b.png", "例.txt", "c.jpg")]
+        for p in (a, b, c):
+            p.write_bytes(b"test")
+        data = json.dumps([{"path": str(p)} for p in (a, b, c)])
+        with patch.object(subprocess, "check_output", return_value=data):
+            text, images = term.read_clipboard()
+        self.assertEqual(text, str(b))
+        self.assertEqual(images, [term.image_block(str(a)), term.image_block(str(c))])
+
+    def test_copy_last_answer_only(self):
+        t = SimpleNamespace(cwd=self.cwd, ask=Mock(return_value="答案\n abc"), h=Mock())
+        with patch.object(subprocess, "run") as pbcopy:
+            term.Term.send(t, "question")
+            pbcopy.assert_not_called()
+            term.Term.command(t, "/copy")
+            self.assertEqual(pbcopy.call_args.args[0], ["pbcopy"])
+            self.assertEqual(pbcopy.call_args.kwargs["input"], "答案\n abc".encode())
+            term.Term.command(t, "/new")
+            term.Term.command(t, "/copy")
+            pbcopy.assert_called_once()
 
     def test_completions_in_git(self):
         subprocess.run(["git", "init", "-q"], cwd=self.cwd, check=True)

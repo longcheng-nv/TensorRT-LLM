@@ -15,17 +15,26 @@ import unittest
 
 CHILD = """
 import json
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import dsv41_term as d
 
+def clipboard():
+    items = json.loads(Path("fake-clipboard").read_text())
+    return items["text"], items["images"]
+
 def ask(self, blocks):
     text = blocks[0]["text"]
+    images = [b["data"] for b in blocks if b["type"] == "image"]
+    if images:
+        text = [text, images]
     if text == "approval":
         with ThreadPoolExecutor(1) as pool:
             text = pool.submit(d.terminal_input().approve).result()
     print('RECEIVED', json.dumps(text), flush=True)
 
 d.server_ok = lambda base: True
+d.read_clipboard = clipboard
 d.Term.start = lambda self, resume=None: None
 d.Term.banner = lambda self: None
 d.Term.ask = ask
@@ -150,6 +159,42 @@ class TerminalTests(unittest.TestCase):
             self.prompt(answer)
         self.press("\x1b[A!\r")
         self.prompt("approval!")
+
+    def test_replace_selection_and_preserve_multiline(self):
+        home = self.start()
+        left = "\x1b[1;2D"
+        self.press("保留e\u0301👍🏽" + left * 2 + "\x1b[200~替换\x1b[201~\r")
+        self.prompt("保留替换")
+        (home / "fake-clipboard").write_text(json.dumps({"text": "a\r\n  b\r", "images": []}))
+        self.press("old" + left * 3 + "\x16end\r")
+        self.prompt("a\n  b\nend")
+        self.press("/paste 不要误发文本\r")
+        self.prompt()
+
+    def test_draft_attachments(self):
+        home = self.start()
+
+        def copy_image(data):
+            block = {"type": "image", "mimeType": "image/png", "data": data}
+            (home / "fake-clipboard").write_text(json.dumps({"text": "", "images": [block]}))
+
+        copy_image("first")
+        self.press("看图\x16")
+        self.until("[图片 1]".encode())
+        copy_image("second")
+        self.press("\x16\r")
+        self.prompt(["看图", ["first", "second"]])
+        self.press("\x1b[A!\r")
+        self.prompt("看图!")
+        self.press("\x16\x16\x7f\r")
+        self.prompt(["请看图片。", ["second"]])
+        self.press("\x16\x03")
+        self.prompt()
+        self.press("已取消\r")
+        self.prompt("已取消")
+        self.press("/paste 这是什么？\r")
+        self.prompt(["这是什么？", ["second"]])
+        self.assertNotIn(b"second", (home / "repl_history").read_bytes())
 
 
 if __name__ == "__main__":

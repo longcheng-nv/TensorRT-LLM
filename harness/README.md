@@ -46,7 +46,10 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 
 | 按键 | 操作 |
 |---|---|
-| Backspace（Mac 的 ⌫）或 Ctrl+H | 删除光标左边的一个字符 |
+| Cmd+C / Cmd+V | 复制终端中用鼠标选中的文字、粘贴文字 |
+| Ctrl+V | 从 macOS 剪贴板粘贴文字，或给当前草稿添加图片 |
+| Shift+← / Shift+→ | 选中草稿中的文字，再粘贴可替换选区 |
+| Backspace（Mac 的 ⌫）或 Ctrl+H | 删除光标左边的一个字符。在整条草稿开头按退格可移除最后一张剪贴板图片 |
 | Fn+Delete（⌦） | 删除光标右边的一个字符 |
 | ← / →，Ctrl+A / Ctrl+E | 左右移动，跳到当前行首或行尾 |
 | ↑ / ↓，Ctrl+R | 行间移动，到首末行后翻历史。Ctrl+R 搜索历史 |
@@ -68,7 +71,10 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
   - **图片：** `@shot.png` 直接给模型看。
   - **二进制文件：** 只传路径。
   - **和拖入的区别：** 拖入文件时不加 `@`，只把路径交给 agent，由它自己决定读不读、读哪部分。
-- **截图提问。** 用 `Ctrl+Shift+Cmd+4` 截图到剪贴板，再输入 `/paste 这个报错是什么意思？`。
+- **粘贴图片。** 用 `Ctrl+Shift+Cmd+4` 截图到剪贴板，或从预览、网页复制图片，然后在 `dsv41>` 按 **Ctrl+V**。看到 `[图片 1]` 后继续写问题，按 Enter 一起发出。可以重复复制和粘贴来添加多张图片。Ctrl+C 会连同草稿一起取消。Cmd+V 由终端处理，只有图片时可能不会向程序发送任何按键。
+  - 支持剪贴板 PNG、JPEG、TIFF。也可在 Finder 中选一张或多张本地图片，按 Cmd+C，再回终端按 Ctrl+V。非图片文件会插入路径。终端粘贴的完整图片路径（含空格）或本地 `file://` 地址也可以单独放一行。
+  - 也可以输入 `/paste 这个报错是什么意思？` 直接发送剪贴板里的图片。只有文字时会提示没有图片。这个命令在按 Enter 时读取剪贴板，Ctrl+V 在按键时就保存图片内容。图片不会写入输入历史，发送后仍会随会话保存。
+- **复制回答。** 输入 `/copy` 将本次交互中当前会话最近的回答正文复制到 macOS 剪贴板，不带推理过程、工具日志和耗时。切换会话后需先收到新回答。
 - **联网。** 直接说"搜索一下…""读一下这个网址…"就行，agent 会自己选工具：
   - **搜索：** `mcp__web__search`，查 Bing，失败时退到 DuckDuckGo，不需要 API key，也不经过 DeepSeek 云端。
   - **读网页：** `web_fetch` 是 DeepSeek Harness 自带的工具，走本机匿名 HTTP，得到的是网页正文。
@@ -80,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
   - 默认只能**写**启动时所在的目录和 `/tmp`，这是 macOS 沙箱（Seatbelt）强制的；**读**不受限制。
   - 想让它改别处的文件，就到那个目录里启动 `dsv41`；确实需要不受限制时用 `dsv41 --full-access`；只想让它看不想让它改，用 `--read-only`。
 - **审批。** 需要授权时，在提示后单独回答 `y`、`yes` 或 `是`。直接按回车或 Ctrl+C 会拒绝。非交互输入自动拒绝审批。
-- **命令：** `/help` `/new` `/sessions` `/resume [序号|id]` `/effort off|low|high|max` `/img <路径> [问题]` `/paste [问题]` `/stats` `/exit`。
+- **命令：** `/help` `/new` `/sessions` `/resume [序号|id]` `/effort off|low|high|max` `/img <路径> [问题]` `/paste [问题]` `/copy` `/stats` `/exit`。
 
 ### 推理强度（`--effort` / `/effort`）
 
@@ -263,7 +269,7 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 
 ## 手动安装 / 重装 harness 部分
 
-已有 1214 环境更新代码后，可以单独补齐终端编辑器依赖并运行离线测试。测试使用临时目录和伪终端，无需启动模型。
+已有 1214 环境更新代码后，可以单独补齐终端编辑器依赖并运行离线测试。测试使用临时目录、伪终端和独立的 macOS 命名剪贴板，不会覆盖系统剪贴板，无需启动模型。
 
 ```sh
 cd ~/Models/DeepInfer-Mac
