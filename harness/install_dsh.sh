@@ -74,8 +74,9 @@ dsh = "deepseek_harness_runtime:main"
 [tool.hatch.build.targets.wheel]
 packages = ["deepseek_harness", "deepseek_harness_runtime"]
 TOML
-uv pip install --python "$stage/bin/python" -c "$here/constraints-dsh.txt" ./sdk
+uv pip install --python "$stage/bin/python" -c "$here/constraints-dsh.txt" ./sdk prompt-toolkit wcwidth
 uv pip check --python "$stage/bin/python"
+"$stage/bin/python" -c 'import prompt_toolkit; from wcwidth import grapheme_boundary_before, iter_graphemes'
 "$stage/bin/python" -c 'from deepseek_harness import DeepSeekHarness, ResumeSessionOptions'
 [ "$("$stage/bin/dsh" --version)" = "0.3.0-rc.2" ]
 for profile in sdk-minimal web; do

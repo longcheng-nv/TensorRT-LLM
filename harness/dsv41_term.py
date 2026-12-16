@@ -24,7 +24,6 @@ import json
 import mimetypes
 import os
 import re
-import select
 import shutil
 import subprocess
 import sys
@@ -60,6 +59,21 @@ def compact_threshold(context: int, max_tokens: int, headroom: int | None = None
 # ------------------------------------------------------------------------------ terminal output
 
 TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def terminal_input():
+    """Keep redirected input and -p usable without the interactive dependencies."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        if __package__:
+            from . import dsv41_input
+        else:
+            import dsv41_input
+    except ImportError as e:
+        print(f"终端编辑器加载失败（{e}），使用基本输入。请运行 bash {HERE}/install.sh 更新依赖。", file=sys.stderr)
+        return None
+    return dsv41_input
 
 
 def c(code: str, s: str) -> str:
@@ -260,20 +274,17 @@ class Live:
 
 # ------------------------------------------------------------------------------ input parsing
 
-_PATH = re.compile(r"""'([^']+)'|"([^"]+)"|((?:~|/)(?:\\.|[^\s\\'"])+)""")
+_QUOTED = r"""(?:'([^'\n]+)'|"([^"\n]+)")"""
+_BARE = r"""(?:\\.|[^\s\\'"])+"""
+# A drag often follows Chinese text without a space. Ignore the inside of @ mentions.
+_PATH = re.compile(rf"(?<![a-zA-Z0-9_/@.\\])(?:{_QUOTED}|((?:~|/){_BARE}))")
+_IMG_ARG = re.compile(rf"(?:{_QUOTED}|({_BARE}))(?=\s|$)")
 
 
-def find_paths(line: str) -> list[tuple[str, str]]:
-    """(raw text, resolved absolute path) for every existing file or directory named in `line`,
-    in the forms Terminal / iTerm2 / VS Code insert on drag-and-drop: `\\ `-escaped or quoted."""
-    found = []
-    for m in _PATH.finditer(line):
-        raw = m.group(0)
-        cand = m.group(1) or m.group(2) or re.sub(r"\\(.)", r"\1", m.group(3))
-        p = os.path.abspath(os.path.expanduser(cand))
-        if os.path.exists(p):
-            found.append((raw, p))
-    return found
+def local_path(m: re.Match, cwd: str) -> str:
+    """Decode quoted or backslash-escaped paths from Terminal, iTerm2 and VS Code."""
+    name = m.group(1) or m.group(2) or re.sub(r"\\(.)", r"\1", m.group(3))
+    return os.path.abspath(os.path.join(cwd, os.path.expanduser(name)))
 
 
 def image_block(path: str) -> dict:
@@ -307,7 +318,7 @@ def clipboard_image() -> str | None:
 # prompt instead (one model step less at ~10 tok/s): text files inline, images attached,
 # directories as a short tree. `@path:10-40` sends only those lines.
 
-MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]+)"|((?:\\.|[^\s"\\])+))')
+MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]+)"(:\d+(?:-\d+)?)?|((?:\\.|[^\s"\\])+))')
 MENTION_MAX_BYTES = int(os.environ.get("DSV41_MENTION_MAX_BYTES", 48_000))  # ~12K tokens of code
 BINARY_EXT = {".pdf", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".dmg", ".pkg", ".app", ".so", ".dylib",
               ".o", ".a", ".bin", ".safetensors", ".npy", ".npz", ".pt", ".pth", ".onnx", ".mp3", ".mp4", ".mov",
@@ -402,7 +413,8 @@ def expand_mentions(line: str, cwd: str) -> tuple[str, list[dict], list[str], li
     blocks, images, notes = [], [], []
     out, last = [], 0
     for m in MENTION.finditer(line):
-        token = m.group(1) if m.group(1) is not None else re.sub(r"\\(.)", r"\1", m.group(2))
+        quoted, span, bare = m.groups()
+        token = quoted + (span or "") if quoted is not None else re.sub(r"\\(.)", r"\1", bare)
         path, rng, tail = resolve_mention(token, cwd)
         out.append(line[last : m.start()])
         last = m.end()
@@ -422,6 +434,8 @@ def expand_mentions(line: str, cwd: str) -> tuple[str, list[dict], list[str], li
             tree, n = dir_tree(path)
             blocks.append({"type": "text", "text": f'<directory path="{path}">\n{tree}\n</directory>'})
             notes.append(f"📁 {name}/（{n} 项，约 {est_tokens(tree):,} tok）")
+        elif not os.path.isfile(path):
+            notes.append(f"跳过非普通文件 {name}，只传路径")
         elif Path(path).suffix.lower() in IMAGE_EXT:
             if path not in images:
                 images.append(path)
@@ -446,37 +460,39 @@ def build_input(line: str, extra_images: list[str] | None = None, cwd: str | Non
     cwd = cwd or os.getcwd()
     text, file_blocks, images, notes = expand_mentions(line, cwd)
     images = list(extra_images or []) + [p for p in images if p not in (extra_images or [])]
-    for raw, path in find_paths(text):
-        if raw.startswith("@"):
-            continue
-        if raw != path:  # escaped / quoted / ~ forms become one plain quoted path
-            text = text.replace(raw, f'"{path}"', 1)
+
+    def drag(m):
+        path = local_path(m, cwd)
+        if not os.path.exists(path):
+            return m.group()
         if Path(path).is_file() and Path(path).suffix.lower() in IMAGE_EXT and path not in images:
             images.append(path)
             notes.append(f"🖼 {Path(path).name}")
+        return path if m.group() == path else f'"{path}"'
+
+    text = _PATH.sub(drag, text)
     for p in extra_images or []:
         notes.append(f"🖼 {Path(p).name}")
-    text = text.strip() or ("请看这张图片。" if images else "请看附上的内容。")
+    if not text.strip():
+        text = "请看这张图片。" if images else "请看附上的内容。"
     blocks = [{"type": "text", "text": text}] + file_blocks + [image_block(p) for p in images]
     return blocks, notes
 
 
 class Completer:
-    """Tab completion of @ mentions (and slash commands) for readline/libedit: `@src/ma<Tab>` completes
+    """Tab completion of @ mentions and slash commands: `@src/ma<Tab>` completes
     the path, `@main<Tab>` searches the workspace by name (git-tracked files when in a repo)."""
 
     COMMANDS = ["/help", "/new", "/sessions", "/resume", "/effort", "/img", "/paste", "/browser", "/stats", "/exit"]
 
     def __init__(self, cwd: str):
-        self.cwd, self.index, self.t_index, self.matches = cwd, [], 0.0, []
+        self.cwd, self.index, self.t_index = cwd, [], 0.0
 
-    def complete(self, text: str, state: int):
-        if state == 0:
-            try:
-                self.matches = self._matches(text)
-            except Exception:  # noqa: BLE001 - completion must never break input
-                self.matches = []
-        return self.matches[state] if state < len(self.matches) else None
+    def matches(self, text: str) -> list[str]:
+        try:
+            return self._matches(text)
+        except (OSError, ValueError):
+            return []
 
     def _matches(self, text: str) -> list[str]:
         if text.startswith("/") and not text.startswith("//"):
@@ -485,7 +501,7 @@ class Completer:
                 return hits
         if not text.startswith("@"):
             return []
-        frag = text[1:].lstrip('"')
+        frag = text[2:] if text.startswith('@"') else re.sub(r"\\(.)", r"\1", text[1:])
         if frag.startswith(("~", "/", ".")) or "/" in frag:
             return self._paths(frag)
         return self._search(frag)
@@ -493,7 +509,9 @@ class Completer:
     @staticmethod
     def _mention(rel: str, is_dir: bool) -> str:
         rel = rel + ("/" if is_dir and not rel.endswith("/") else "")
-        return f'@"{rel}' + ("" if is_dir else '"') if " " in rel else f"@{rel}"
+        if is_dir:  # Keep the directory usable both as a complete mention and as a path prefix.
+            return "@" + rel.replace(" ", "\\ ")
+        return f'@"{rel}"' if " " in rel else f"@{rel}"
 
     def _paths(self, frag: str) -> list[str]:
         head, part = os.path.split(frag)
@@ -515,10 +533,10 @@ class Completer:
             return self.index
         files: list[str] = []
         try:
-            r = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=self.cwd, capture_output=True,
+            r = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=self.cwd, capture_output=True,
                                text=True, timeout=3)
-            if r.returncode == 0:
-                files = r.stdout.splitlines()[:50_000]
+            if r.returncode == 0 and r.stdout:
+                files = r.stdout.rstrip("\0").split("\0")[:50_000]
         except (OSError, subprocess.SubprocessError):
             pass
         if not files:
@@ -641,8 +659,11 @@ class Term:
                     out(c(YELLOW, f"\n⚠ 需要授权：{p.get('toolName', '?')} — {p.get('reason') or ''}"))
                     detail = json.dumps({k: v for k, v in p.items() if k not in ('toolName', 'reason')}, ensure_ascii=False)
                     out(c(YELLOW, "  " + detail[:600]))
-                    ans = input(c(YELLOW, "  允许这一次？[y/N] ")).strip().lower()
-                h.client.respond(req.id, {"outcome": "allowed-once" if ans in ("y", "yes", "是") else "rejected"})
+                    editor = terminal_input()
+                    allowed = editor is not None and editor.approve()
+                    if editor is None:
+                        out(c(YELLOW, "  非交互输入，已拒绝。"))
+                h.client.respond(req.id, {"outcome": "allowed-once" if allowed else "rejected"})
             except Exception:  # noqa: BLE001 - never leave a request hanging open
                 try:
                     h.client.respond(req.id, {"outcome": "rejected"})
@@ -797,7 +818,8 @@ class Term:
         out(c(GRAY, f"  工作目录 {self.cwd} · 权限：{perm.get(self.a.permission, self.a.permission)}"))
         web = "web_fetch + 搜索" + (" + 浏览器（可登录，/browser off 关闭）" if self.browser else "（浏览器已关，/browser on 打开）")
         out(c(GRAY, f"  会话 {self.session.id} · 联网：{web}"))
-        out(c(GRAY, "  @文件 引用（Tab 补全）· 拖入文件 = 附上路径（图片直接给模型看）· /paste 贴剪贴板图片 · /help · Ctrl+C 中断 · Ctrl+D 退出"))
+        out(c(GRAY, "  @文件 引用（Tab 补全）· 拖入文件附上路径或图片 · /paste 贴剪贴板图片 · /help"))
+        out(c(GRAY, "  Enter 发送 · Ctrl+J 换行 · Ctrl+C 取消输入或中断请求 · 空行 Ctrl+D 退出"))
 
     HELP = """引用本地文件（@，Tab 补全）：
   @notes.txt 解释一下      文本文件：内容随问题一起发给模型（超过约 48 KB 只附开头）
@@ -820,12 +842,14 @@ class Term:
   /browser on|off       浏览器工具开关（可登录的 Chrome 窗口；关掉后每个新会话的提示少约 740 token）
   /stats                服务端上一次请求的统计
   /exit                 退出（或 Ctrl+D）
-多行输入：行尾加 \\ 续行；直接粘贴多行文本会合并成一条。"""
+编辑：Backspace 向左删，Fn+Delete 向右删。↑/↓ 在行间移动或翻历史，Ctrl+R 搜索历史。
+多行：Ctrl+J、Esc 后按 Enter 或行尾单个 \\ 加 Enter 换行。粘贴后可继续编辑，Enter 发送。
+Ctrl+C 取消输入或中断请求，空行 Ctrl+D 退出。"""
 
     def command(self, line: str) -> bool:
         """Handle a slash command; False when it is not one of ours (then it goes to the model)."""
-        cmd, _, rest = line.partition(" ")
-        rest = rest.strip()
+        parts = line.split(maxsplit=1)
+        cmd, rest = parts[0], parts[1] if len(parts) > 1 else ""
         if cmd in ("/exit", "/quit"):
             raise EOFError
         if cmd == "/help":
@@ -884,18 +908,22 @@ class Term:
                     return True
                 self.send(rest, [img])
             else:
-                paths = find_paths(rest)
-                if not paths:
-                    out(c(RED, "找不到文件。用法：/img <路径> [问题]"))
+                m = _IMG_ARG.match(rest)
+                path = local_path(m, self.cwd) if m else None
+                if not path or not os.path.isfile(path):
+                    out(c(RED, "找不到图片。用法：/img <路径> [问题]"))
                     return True
-                raw, path = paths[0]
-                self.send(rest.replace(raw, "", 1), [path])
+                self.send(rest[m.end():].lstrip(), [path])
         else:
             return False
         return True
 
     def send(self, text: str, images: list[str] | None = None) -> None:
-        blocks, notes = build_input(text, images, cwd=self.cwd)
+        try:
+            blocks, notes = build_input(text, images, cwd=self.cwd)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            out(c(RED, f"✗ 无法准备输入，未发送：{e}"))
+            return
         for n in notes:
             out(c(GRAY, "  " + n))
         try:
@@ -911,45 +939,46 @@ class Term:
             out(c(YELLOW, "  重启 harness 并恢复会话…"))
             self.restart()
 
-    def read(self) -> str:
-        prompt = "\001\033[1;36m\002dsv41 ❯\001\033[0m\002 " if TTY else "dsv41> "
-        line = input(prompt)
-        lines = [line]
-        while lines[-1].endswith("\\"):
+    @staticmethod
+    def read_plain() -> str:
+        lines = [input("dsv41> ")]
+        while lines[-1].endswith("\\") and not lines[-1].endswith("\\\\"):
             lines[-1] = lines[-1][:-1]
             lines.append(input("… "))
-        if sys.stdin.isatty():  # a multi-line paste arrives at once: keep it as one prompt
-            while select.select([sys.stdin], [], [], 0.05)[0]:
-                lines.append(input(""))
-        return "\n".join(lines).strip()
+        return "\n".join(lines)
 
     def repl(self) -> None:
+        editor = terminal_input()
+        read = self.read_plain
+        if editor is not None:
+            read = editor.make_editor(self.home.parent / "repl_history", Completer(self.cwd).matches, TTY).prompt
         self.banner()
         while True:
             try:
-                line = self.read()
+                line = read()
             except KeyboardInterrupt:
                 out("")
                 continue
             except EOFError:
                 out("")
                 return
-            if not line:
+            stripped = line.strip()
+            if not stripped:
                 continue
             try:
-                if line.startswith("/") and self.command(line):
+                if "\n" not in line and stripped.startswith("/") and self.command(stripped):
                     continue
+                self.send(line)
             except EOFError:
                 return
             except KeyboardInterrupt:
                 out("")
                 continue
-            except Exception as e:  # noqa: BLE001 - a failed command must not end the REPL
+            except Exception as e:  # noqa: BLE001 - keep the REPL open on input or command errors
                 out(c(RED, f"✗ {type(e).__name__}: {str(e)[:500]}"))
                 if self.h is None:
                     self.start()
                 continue
-            self.send(line)
 
 
 def server_ok(base: str) -> bool:
@@ -1000,32 +1029,7 @@ def main(argv=None) -> int:
                     out(c(GRAY, "  " + n))
                 t.ask(blocks)
             return 0
-        try:
-            import readline  # line editing (CJK backspace, arrows), history and @ completion for input()
-
-            hist = Path(a.home).parent / "repl_history"
-            try:
-                readline.read_history_file(hist)
-            except OSError:
-                pass
-            readline.set_history_length(2000)
-            completer = Completer(t.cwd)
-            readline.set_completer(completer.complete)
-            readline.set_completer_delims(" \t\n")
-            if "libedit" in (readline.__doc__ or ""):  # macOS / uv Pythons ship libedit
-                readline.parse_and_bind("bind ^I rl_complete")
-            else:
-                readline.parse_and_bind("tab: complete")
-        except ImportError:
-            hist = None
-        try:
-            t.repl()
-        finally:
-            if hist is not None:
-                try:
-                    readline.write_history_file(hist)
-                except OSError:
-                    pass
+        t.repl()
         return 0
     finally:
         t.close()

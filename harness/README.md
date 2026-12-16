@@ -42,14 +42,28 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 
 ## 在终端里怎么用
 
+在 `dsv41>` 后编辑问题。支持括号粘贴（bracketed paste）的终端会把粘贴的多行文字放进同一条草稿，保留缩进和空行。检查后按 Enter 发送。多行草稿整体作为提示词，只有单行输入才执行本地斜杠命令。
+
+| 按键 | 操作 |
+|---|---|
+| Backspace（Mac 的 ⌫）或 Ctrl+H | 删除光标左边的一个字符 |
+| Fn+Delete（⌦） | 删除光标右边的一个字符 |
+| ← / →，Ctrl+A / Ctrl+E | 左右移动，跳到当前行首或行尾 |
+| ↑ / ↓，Ctrl+R | 行间移动，到首末行后翻历史。Ctrl+R 搜索历史 |
+| Ctrl+J、Esc 后按 Enter，或手打单个 `\` 后按 Enter | 插入换行，继续编辑 |
+| Ctrl+C | 编辑时取消草稿，生成时中断请求并恢复会话 |
+| Ctrl+D | 草稿为空时退出。有内容时向右删除 |
+
+如果终端把 ⌫ 映射成了向前删除（发送 `ESC [ 3 ~`），可用 `DSV41_BACKSPACE=delete dsv41` 让该序列也向左删。此时仍可用 Ctrl+D 向右删。终端未启用括号粘贴时，粘贴中的回车可能会发送消息。
+
 - **直接输入问题。** 回答是边生成边显示的：灰字是思考，白字是回答，青色 `⚙ bash: …` 是 agent 执行的命令，`│` 后面是命令输出。
 - **拖文件进来。** 从 Finder 把文件拖进 Terminal 窗口，会插入路径（空格转义成 `\ `，或者带引号），`dsv41` 都能识别：
   - 图片（png/jpg/gif/webp/heic…）会作为图片附上，模型能直接看到；
   - 其他文件只把路径整理好留在文字里，agent 会用 bash 自己去读；
   - 同一行可以拖多个文件，再接着写问题。
 - **用 `@` 引用文件。** 语法沿用 DeepSeek Harness 的：`@path`，路径有空格时写 `@"path"`，相对路径从工作目录算起。引用的内容会随问题一起发给模型，省掉 agent 再读一次文件的那一步（在约 10 tok/s 下大约省 5–10 s）。
-  - **补全：** 按 Tab。`@ma<Tab>` 按文件名在工作目录里查找（在 git 仓库里时只找受管文件），`@src/<Tab>` 按路径补全。
-  - **文本文件：** 内容内联，超过约 48 KB 只附开头（`DSV41_MENTION_MAX_BYTES` 可调）；`@file.py:40-80` 只附这几行。
+  - **补全：** 按 Tab。`@ma<Tab>` 按文件名在工作目录里查找（Git 仓库里包括已跟踪文件和未忽略的新文件），`@src/<Tab>` 按路径补全。
+  - **文本文件：** 内容内联，超过约 48 KB 只附开头（`DSV41_MENTION_MAX_BYTES` 可调）；`@file.py:40-80` 只附这几行。带空格的路径也可以写成 `@"示例 目录/文件.txt":2-4`。
   - **目录：** `@src/` 附上两层目录树。
   - **图片：** `@shot.png` 直接给模型看。
   - **二进制文件：** 只传路径。
@@ -65,9 +79,8 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 - **它能动哪些文件。**
   - 默认只能**写**启动时所在的目录和 `/tmp`，这是 macOS 沙箱（Seatbelt）强制的；**读**不受限制。
   - 想让它改别处的文件，就到那个目录里启动 `dsv41`；确实需要不受限制时用 `dsv41 --full-access`；只想让它看不想让它改，用 `--read-only`。
-- **中断。** `Ctrl+C` 会中断当前请求：harness 重启，会话保留。服务端会把正在算的那一步收尾后再接下一个请求。
+- **审批。** 需要授权时，在提示后单独回答 `y`、`yes` 或 `是`。直接按回车或 Ctrl+C 会拒绝。非交互输入自动拒绝审批。
 - **命令：** `/help` `/new` `/sessions` `/resume [序号|id]` `/effort off|low|high|max` `/img <路径> [问题]` `/paste [问题]` `/stats` `/exit`。
-- **多行输入：** 行尾加 `\` 续行；直接粘贴多行文本会合并成一条。
 
 ### 推理强度（`--effort` / `/effort`）
 
@@ -215,6 +228,7 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 | 位置 | 作用 |
 |---|---|
 | `~/Models/dsh/venv` | 从官方标签构建的 Python SDK、官方 npm CLI `@deepseek-ai/dsh@0.3.0-rc.2` 及私有 Node 24.24.0（macOS arm64） |
+| `~/Models/dsh/repl_history` | 交互输入历史，沿用 macOS libedit 格式，最多 2,000 条。多行草稿发送后记为一条，取消的草稿和审批答复不入历史 |
 | `~/Models/dsh/home` | 终端 agent 的 `DSH_HOME`：会话（`sessions/<目录>/session-*/`）、附件、profile |
 | `~/Models/dsh/home-web` | `dsv41 web` 的 `DSH_HOME`。必须和终端分开：Web profile 用 zstd 存会话，遇到终端的 `.jsonl` 会话目录会启动失败 |
 | `~/Models/dsh/run` | 模型服务的 pid、模式、日志（`server.log`） |
@@ -248,6 +262,14 @@ curl -fsSL https://raw.githubusercontent.com/longcheng-nv/TensorRT-LLM/deepinfer
 服务端（`deepinfer_mac/server.py`）只加了一个只读的 `GET /live` 接口，返回当前请求的阶段、prompt/缓存命中/已生成 token 数和已生成的文字。原因是官方 SDK 只在每一步结束时才给出完整消息，终端靠它做逐字显示。
 
 ## 手动安装 / 重装 harness 部分
+
+已有 1214 环境更新代码后，可以单独补齐终端编辑器依赖并运行离线测试。测试使用临时目录和伪终端，无需启动模型。
+
+```sh
+cd ~/Models/DeepInfer-Mac
+uv pip install --python ../dsh/venv/bin/python -c harness/constraints-dsh.txt prompt-toolkit wcwidth
+../dsh/venv/bin/python -m unittest discover -s harness -p 'test_dsv41_*.py' -v
+```
 
 `install.sh` 做的就是下面这些（引擎和模型已经就位时）：
 

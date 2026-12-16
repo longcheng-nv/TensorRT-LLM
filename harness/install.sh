@@ -99,6 +99,8 @@ step "5/7 DeepSeek Harness（${DSH_VERSION}）→ ${DSH_ROOT}/venv"
 mkdir -p "$DSH_ROOT/home"
 dshv() { DSH_HOME="$DSH_ROOT/home" "$DSH_ROOT/venv/bin/dsh" --version 2>/dev/null; }   # needs an explicit home
 if [ "$(dshv || true)" = "$DSH_VERSION" ]; then
+  # Existing 1214 installations may predate the interactive editor.
+  direct uv pip install --python "$DSH_ROOT/venv/bin/python" -c "$HARNESS/constraints-dsh.txt" prompt-toolkit wcwidth
   ok "已就绪（dsh $(dshv)）"
 else
   direct bash "$HARNESS/install_dsh.sh" "$DSH_ROOT/venv"
