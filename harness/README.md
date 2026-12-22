@@ -1,24 +1,34 @@
-# dsv41：在 Mac 终端里用 DeepSeek Harness 驱动本地 DeepSeek-V4.1-Flash
+# dsv41：在 Mac 终端里用 Claude Code 驱动本地 DeepSeek-V4.1-Flash
 
 使用报告（当前配置、用法、速度、长上下文、限制，2026-12-01）：[`mac-deploy-tests/DSV41_USAGE_REPORT.html`](../mac-deploy-tests/DSV41_USAGE_REPORT.html)。完整报告（架构、性能、测试、限制，2026-11-24）：[`mac-deploy-tests/DSV41_MAC_REPORT.html`](../mac-deploy-tests/DSV41_MAC_REPORT.html)。
 
-一条命令：`dsv41`。它会先确认本地模型服务在跑（没跑就在后台启动），然后在**当前目录**打开一个终端 agent。这个 agent 是 DeepSeek 官方的 DeepSeek Harness（`dsh`），用的是 `sdk-minimal` 配置，也就是模型卡里 "DSH Minimal" 那套脚手架：一句话人设，加持久 bash、`read_image`、`working_directory` 三个工具。
+一条命令：`dsv41`。它会先确认本地模型服务在跑（没跑就在后台启动），然后在**当前目录**启动 **Claude Code**（`claude`），指向本机 `DeepInfer-Mac` 的 Anthropic Messages 兼容端点（`http://127.0.0.1:8000`），使用独立的 `CLAUDE_CONFIG_DIR=~/Models/claude-code`（完全不影响你日常云端 `~/.claude` 配置）。
 
 ```
-dsv41 [--effort E]        终端 agent（当前目录）；需要时自动启动模型服务
-dsv41 -p "问题"            只问一句就退出（可重复 -p；--image 图片 附图）
-dsv41 --video 文件 -p "问题"  分析本地画面与声音。也可用 --audio 或 --media
-dsv41 media-install       安装可选的本机语音识别和声音分类组件
-dsv41 --resume            继续本目录最近一次会话
-dsv41 web [--effort E]    浏览器界面（默认 Minimal agent，可拖图片）；会自动打开浏览器，
-                          地址是终端里打印的 http://127.0.0.1:3080/?token=…（需要带 token 访问）
+dsv41 [--effort E]        在当前目录启动 Claude Code（需要时自动在后台启动模型服务）
+dsv41 -p "问题"            非交互单次提问后退出（所有 Claude Code 原生参数直接透传）
+dsv41 --resume [id]       继续历史会话（或 dsv41 -c 继续本目录最近一次会话）
+dsv41 --read-only         只读计划模式（--permission-mode plan）
+dsv41 --full-access       跳过权限确认（--permission-mode bypassPermissions）
+dsv41 --browser           额外挂载本机可登录 Chrome 浏览器 MCP（需 tools-venv）
+dsv41 --no-web            不挂载本机搜索 MCP
 dsv41 serve [--lossless] [--cache-gb N] [--effort E]   只启动模型服务（后台）
 dsv41 stop | restart [同 serve 的参数] | status | log
-dsv41 test [--quick]      整套验收测试（16 项，含搜索、web_fetch、登录流程、截图、上下文压缩），结果写到 ~/Models/logs/dsh/
-                          （--only compact 只跑压缩检查，约 10 分钟）
+dsv41 test [--quick]      Claude Code + DeepInfer-Mac 端到端验收测试（结果写到 ~/Models/logs/claude-code/）
+dsv41 dsh | web           旧版 DeepSeek Harness 可选入口（仅当本机仍保留 ~/Models/dsh/venv 时可用）
 ```
 
-`--effort` 是推理强度：`off | low | high | max`，默认 `low`，详见下面“推理强度”一节。
+`--effort` 是推理强度：`off | low | medium | high | xhigh | max`，默认 `low`；会话内仍可用 `/effort` 随时切换。
+
+### Claude Code 本地化关键配置（由 `dsv41` 自动注入）
+- **完全隔离配置**：`CLAUDE_CONFIG_DIR=~/Models/claude-code`，首次启动自动写入 `.claude.json`（跳过主题/登录向导）与 `settings.json`，绝不改动 `~/.claude`。
+- **模型与窗口**：`ANTHROPIC_BASE_URL=http://127.0.0.1:8000`、`ANTHROPIC_MODEL=deepseek-flash`（同时映射 Sonnet/Opus/Haiku/Subagent 别名）、`CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144`（80% 自动压缩）、`CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384`；服务端额外实现 `/v1/messages/count_tokens`、`claude-*` 别名回落及 `redacted_thinking` / 服务端工具兼容归一化。
+- **保护单槽前缀缓存**：默认权限模式为 `acceptEdits`（避免 Claude Code 默认 `auto` 模式的后台安全分类器挤占本地唯一 KV 槽），关闭后台会话标题、提示预测、离席摘要、遥测与自动记忆；启用 `--exclude-dynamic-system-prompt-sections` 与精简工具描述（`CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT=1`），默认工具集为 `Bash,Read,Edit,Write,Glob,Grep,WebFetch` + 本地 `mcp__web__search`（使用 `~/Models/claude-code/tools-venv`，共约 7.3K token，可通过 `--tools default` 打开全部内置工具）。
+- **长 prefill 超时保护**：`API_TIMEOUT_MS=1800000`（30 分钟），关闭流式空闲看门狗，避免本地长上下文 prefill 被误判超时。
+
+---
+
+## 以下为原 DeepSeek Harness 部署与长上下文测试记录（历史参考）
 
 ## 一键部署（新 Mac）
 

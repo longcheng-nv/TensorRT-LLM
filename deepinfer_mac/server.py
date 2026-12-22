@@ -70,6 +70,50 @@ def apply_default_effort(protocol: str, body, effort: str | None):
     return {**body, parents[0]: {**(holder if isinstance(holder, dict) else {}), leaf: value}}
 
 
+def normalize_messages_request(body):
+    if not isinstance(body, dict):
+        return body
+    out = dict(body)
+    model = out.get("model")
+    if isinstance(model, str) and model.lower().startswith("claude-"):
+        out["model"] = "deepseek-flash"
+    msgs = out.get("messages")
+    if isinstance(msgs, list):
+        new_msgs = []
+        changed = False
+        for m in msgs:
+            if isinstance(m, dict) and isinstance(m.get("content"), list):
+                kept = [b for b in m["content"] if not (isinstance(b, dict) and b.get("type") == "redacted_thinking")]
+                if len(kept) != len(m["content"]):
+                    changed = True
+                    m = {**m, "content": kept or [{"type": "text", "text": ""}]}
+            new_msgs.append(m)
+        if changed:
+            out["messages"] = new_msgs
+    tools = out.get("tools")
+    if isinstance(tools, list):
+        kept_tools = []
+        for t in tools:
+            if not isinstance(t, dict):
+                kept_tools.append(t)
+                continue
+            ttype = t.get("type")
+            if ttype is not None:
+                if ttype == "custom" and "input_schema" in t:
+                    t = {k: v for k, v in t.items() if k != "type"}
+                elif "input_schema" not in t:
+                    continue
+            kept_tools.append(t)
+        if kept_tools and all(isinstance(t, dict) and t.get("defer_loading") for t in kept_tools):
+            kept_tools = [{k: v for k, v in t.items() if k != "defer_loading"} for t in kept_tools]
+        if kept_tools:
+            out["tools"] = kept_tools
+        else:
+            out.pop("tools", None)
+            out.pop("tool_choice", None)
+    return out
+
+
 def conversion_options() -> ConversionOptions:
     return ConversionOptions().with_model_alias("deepseek-flash", ModelVersion.DeepseekV41Flash).with_model_alias(
         "deepseek-v4-flash", ModelVersion.DeepseekV41Flash
@@ -242,14 +286,22 @@ def create_app(llm: LLM, default_effort: str | None = None) -> FastAPI:
         async def handler(request: Request) -> Response:
             req_t, _ = PROTOCOLS[protocol]
             raw = await request.body()
-            if default_effort:
+            response_model = None
+            if default_effort or protocol == "messages":
                 try:
-                    raw = json.dumps(apply_default_effort(protocol, json.loads(raw), default_effort)).encode()
+                    parsed = json.loads(raw)
+                    if protocol == "messages":
+                        if isinstance(parsed, dict) and isinstance(parsed.get("model"), str):
+                            response_model = parsed["model"]
+                        parsed = normalize_messages_request(parsed)
+                    if default_effort:
+                        parsed = apply_default_effort(protocol, parsed, default_effort)
+                    raw = json.dumps(parsed).encode()
                 except ValueError:
                     pass  # not JSON: the request parser below reports it
             try:
                 req = req_t(raw)
-                model = req.model or "deepseek-flash"
+                model = response_model or req.model or "deepseek-flash"
                 conv = req.convert(conversion_options())
                 prompt_ids, sources = encode_conversation(conv.conversation, llm.root, raw_sources=True)
                 images = resolve_images(sources)
@@ -265,6 +317,23 @@ def create_app(llm: LLM, default_effort: str | None = None) -> FastAPI:
 
     for path, protocol in (("/v1/chat/completions", "chat_completions"), ("/v1/responses", "responses"), ("/v1/messages", "messages")):
         app.add_api_route(path, route(protocol), methods=["POST"])
+
+    @app.post("/v1/messages/count_tokens")
+    async def count_tokens(request: Request) -> Response:
+        raw = await request.body()
+        try:
+            parsed = normalize_messages_request(json.loads(raw))
+            if isinstance(parsed, dict):
+                parsed.setdefault("max_tokens", 1)
+                if default_effort:
+                    parsed = apply_default_effort("messages", parsed, default_effort)
+            raw = json.dumps(parsed).encode()
+            req = MessagesRequest(raw)
+            conv = req.convert(conversion_options())
+            prompt_ids, _ = encode_conversation(conv.conversation, llm.root, raw_sources=True)
+        except ValueError as e:
+            return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error"}}, status_code=400)
+        return JSONResponse({"input_tokens": len(prompt_ids)})
 
     @app.get("/v1/models")
     async def models():

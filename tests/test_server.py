@@ -96,3 +96,38 @@ def test_reserved_image_token_is_bad_request(client):
     })
     assert r.status_code == 400, r.text
     assert r.json()["error"]["type"] == "invalid_request_error"
+
+
+def test_messages_claude_compat_and_count_tokens(client):
+    req = {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 6,
+        "temperature": 0,
+        "thinking": {"type": "disabled"},
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"type": "custom", "name": "Read", "description": "read a file",
+             "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}, "defer_loading": True},
+        ],
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "opaque"}, {"type": "text", "text": "hello"}]},
+            {"role": "user", "content": "again"},
+        ],
+    }
+    rc = client.post("/v1/messages/count_tokens", json={k: v for k, v in req.items() if k != "max_tokens"})
+    assert rc.status_code == 200, rc.text
+    assert rc.json()["input_tokens"] > 0
+
+    r = client.post("/v1/messages", json=req)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["type"] == "message" and body["model"] == "claude-sonnet-4-6" and body["usage"]["output_tokens"] >= 1
+
+    with client.stream("POST", "/v1/messages?beta=true", json={**req, "stream": True}) as rs:
+        assert rs.status_code == 200
+        events = [l.split(": ", 1)[1] for l in rs.iter_lines() if l.startswith("event: ")]
+    assert "message_start" in events and events[-1] == "message_stop"
+
+    bad = client.post("/v1/messages", json={"model": "gpt-4o", "max_tokens": 6, "messages": [{"role": "user", "content": "hi"}]})
+    assert bad.status_code == 400

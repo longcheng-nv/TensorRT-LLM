@@ -1,28 +1,42 @@
 #!/usr/bin/env bash
-# dsv41 — DeepSeek-V4.1-Flash on this Mac, driven by DeepSeek Harness, from one command.
+# dsv41 — DeepSeek-V4.1-Flash on this Mac, driven by Claude Code, from one command.
 #
-#   dsv41 [--effort E]        terminal agent in the current directory (starts the model server if needed)
-#   dsv41 -p "question"       one prompt, then exit            (all chat options: dsv41 chat --help)
-#   dsv41 --video FILE -p "question"    local frames + speech (--audio or --media also accepted)
-#   dsv41 media-install       install local speech recognition (whisper.cpp, model and VAD)
-#   dsv41 --resume            continue the last session of this directory
-#   dsv41 web [--effort E]    DeepSeek Harness browser UI (http://127.0.0.1:3080), Minimal agent by default
+#   dsv41 [--effort E]        interactive Claude Code in the current directory (starts model server if needed)
+#   dsv41 -p "question"       non-interactive single prompt, then exit (all Claude Code flags pass through)
+#   dsv41 --resume [id]       resume a previous Claude Code session (or -c / --continue for the latest)
+#   dsv41 --read-only         read-only plan mode (--permission-mode plan)
+#   dsv41 --full-access       bypass permission prompts (--permission-mode bypassPermissions)
+#   dsv41 --browser           also mount local Chrome browser MCP (if ~/Models/claude-code/tools-venv is installed)
+#   dsv41 --no-web            do not mount local web search MCP
 #   dsv41 serve [--lossless] [--cache-gb N] [--effort E]   start only the model server (background)
 #   dsv41 stop | restart [serve options] | status | log
-#   dsv41 test [--quick]      acceptance test of the whole stack
+#   dsv41 test [--quick]      acceptance test of the Claude Code + DeepInfer-Mac stack
+#   dsv41 dsh | web           legacy DeepSeek Harness entry points (optional, only if ~/Models/dsh/venv exists)
 #
-#   --effort E   reasoning effort: off (no thinking, fastest) | low (default) | high | max (think
-#                longer: better on hard tasks, but at ~10 tok/s minutes slower). Inside the agent:
-#                /effort E. For serve/restart it is the default of API requests that name no effort
-#                (without it the API default, high).
+#   --effort E   reasoning effort: off (no thinking, fastest) | low (default) | medium | high | xhigh | max.
+#                Inside Claude Code: /effort E. For serve/restart: off | low | high | max (default when API
+#                requests omit effort; without it the API default is high).
 #
-# Environment: DSV41_CACHE_GB (6-16, default: doctor's estimate from free memory, at most DSV41_LONG_CACHE_GB = 10
-# when the agent's window (--context / DSV41_CONTEXT) is past 256K), DSV41_MODE
-# (fast|lossless), DSV41_EFFORT (= --effort of the agent and web UI), DSV41_CONTEXT (context window
-# the agent plans for, 262144), DSV41_MAX_TOKENS (output cap of one model step, 16384),
-# DSV41_COMPACT_HEADROOM (compaction summary budget, default DSV41_CONTEXT/8), DSV41_PORT (8000),
-# DSH_PERMISSION_MODE (workspace-write), DSV41_KV_CACHE (1: the server keeps conversation states on SSD in
-# DSV41_KV_DIR, default ~/Models/dsh/kvcache-1214, up to DSV41_KV_GB, default 20; 0 = off).
+# Environment:
+#   DSV41_CLAUDE_BIN          path to claude CLI (default: claude on PATH or ~/.local/bin/claude)
+#   DSV41_CLAUDE_DIR          isolated CLAUDE_CONFIG_DIR (default: ~/Models/claude-code; never touches ~/.claude)
+#   DSV41_CACHE_GB            6-16 (default: doctor's estimate from free memory, capped at DSV41_LONG_CACHE_GB=10
+#                             when --context / DSV41_CONTEXT > 256K)
+#   DSV41_MODE                fast (default) | lossless
+#   DSV41_EFFORT              default reasoning effort for Claude Code (default: low)
+#   DSV41_CONTEXT             context window Claude Code plans for (default: 262144; auto-compact at 80%)
+#   DSV41_AUTO_COMPACT        override auto-compact token threshold (default: 80% of DSV41_CONTEXT)
+#   DSV41_MAX_TOKENS          max output tokens per model step (default: 16384)
+#   DSV41_PERMISSION_MODE     default Claude Code --permission-mode (default: acceptEdits; avoids auto-mode
+#                             classifier requests on the single-slot local KV cache)
+#   DSV41_CLAUDE_TOOLS        default --tools list (default: Bash,Read,Edit,Write,Glob,Grep,WebFetch;
+#                             set to "default" for all built-in Claude Code tools)
+#   DSV41_SIMPLE_PROMPT       1 (default: shorter tool descriptions for ~3x faster Turn-1 prefill) | 0
+#   DSV41_WEB_SEARCH          1 (default: mount local Bing/DDG MCP if tools-venv exists) | 0
+#   DSV41_BROWSER             0 (default) | 1 (also mount local Chrome browser MCP if tools-venv exists)
+#   DSV41_API_TIMEOUT_MS      HTTP timeout for long local prefills (default: 1800000 = 30 min)
+#   DSV41_PORT                model server port (default: 8000)
+#   DSV41_KV_CACHE            1 (default: persist KV states on SSD in DSV41_KV_DIR up to DSV41_KV_GB=20) | 0
 set -euo pipefail
 
 self="${BASH_SOURCE[0]}"
@@ -31,35 +45,101 @@ while [ -L "$self" ]; do
   case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
 done
 HARNESS="$(cd "$(dirname "$self")" && pwd)"
-ENGINE="$(cd "$HARNESS/.." && pwd)"                       # DeepInfer-Mac checkout
-MODELS="$(cd "$ENGINE/.." && pwd)"                        # ~/Models
+ENGINE="$(cd "$HARNESS/.." && pwd)"                           # DeepInfer-Mac checkout
+MODELS="$(cd "$ENGINE/.." && pwd)"                            # ~/Models
 MODEL_DIR="${DSV41_MODEL:-$MODELS/dsv41-mac}"
-DSH_ROOT="${DSV41_DSH_ROOT:-$MODELS/dsh}"                 # venv/ (official SDK + runtime), home/ (DSH_HOME), run/
-RUN="$DSH_ROOT/run"
-KV_DIR="${DSV41_KV_DIR:-$DSH_ROOT/kvcache-1214}"            # keep 1017 states separate (DSV41_KV_CACHE=0: off)
+CLAUDE_HOME="${DSV41_CLAUDE_DIR:-$MODELS/claude-code}"
+RUN="${DSV41_RUN_DIR:-$CLAUDE_HOME/run}"
+KV_DIR="${DSV41_KV_DIR:-$CLAUDE_HOME/kvcache-1214}"
+DSH_ROOT="${DSV41_DSH_ROOT:-$MODELS/dsh}"                     # optional: tools-venv & legacy dsh fallback
 PORT="${DSV41_PORT:-8000}"
 BASE="http://127.0.0.1:$PORT"
 PY_ENGINE="$ENGINE/.venv/bin/python"
+if [ -x "$CLAUDE_HOME/tools-venv/bin/python" ]; then
+  PY_TOOLS="$CLAUDE_HOME/tools-venv/bin/python"
+else
+  PY_TOOLS="$DSH_ROOT/tools-venv/bin/python"
+fi
 PY_DSH="$DSH_ROOT/venv/bin/python"
-mkdir -p "$RUN"
+mkdir -p "$CLAUDE_HOME" "$RUN"
 
-export DSH_HOME="${DSH_HOME:-$DSH_ROOT/home}"
-export DSV41_MEDIA_DIR="${DSV41_MEDIA_DIR:-$DSH_ROOT/media}"
-export DEEPSEEK_BASE_URL="$BASE"
-export DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY_LOCAL:-local}"   # the local server ignores it; the harness wants one
-export DSH_TELEMETRY_MODE=DISABLED
-export NO_PROXY="127.0.0.1,localhost,::1${NO_PROXY:+,$NO_PROXY}" no_proxy="127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}"
+export NO_PROXY="127.0.0.1,localhost,::1${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}"
 
 say()  { printf '%s\n' "$*" >&2; }
 die()  { say "dsv41: $*"; exit 1; }
-check_effort() { case "${1:-}" in off|low|high|max) ;; *) die "--effort 只能是 off | low | high | max（收到：${1:-空}）" ;; esac; }
+check_server_effort() { case "${1:-}" in off|low|high|max) ;; *) die "serve --effort 只能是 off | low | high | max（收到：${1:-空}）" ;; esac; }
+check_effort() { case "${1:-}" in off|low|medium|high|xhigh|max) ;; *) die "--effort 只能是 off | low | medium | high | xhigh | max（收到：${1:-空}）" ;; esac; }
 up()   { curl -s --noproxy '*' --max-time 3 "$BASE/v1/models" 2>/dev/null | grep -q deepseek-flash; }
 pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
-server_pid() { cat "$RUN/server.pid" 2>/dev/null || true; }
-mode_label() { case "$1" in lossless) echo "lossless（无损、确定性，约 4.5 tok/s）" ;; fast) echo "fast（有损、不可复现，约 10 tok/s）" ;; unknown|"") echo "模式未知（不是这份 dsv41 启动的服务）" ;; *) echo "${1}" ;; esac; }
+server_pid() {
+  local p=""
+  p="$(cat "$RUN/server.pid" 2>/dev/null || true)"
+  if ! pid_alive "$p" && [ -f "$DSH_ROOT/run/server.pid" ]; then
+    local legacy; legacy="$(cat "$DSH_ROOT/run/server.pid" 2>/dev/null || true)"
+    pid_alive "$legacy" && p="$legacy"
+  fi
+  printf '%s' "$p"
+}
+mode_label() { case "$1" in lossless) echo "lossless（无损、确定性，约 5.4 tok/s）" ;; fast) echo "fast（有损、不可复现，约 11.5 tok/s）" ;; unknown|"") echo "模式未知（不是这份 dsv41 启动的服务）" ;; *) echo "${1}" ;; esac; }
 
-[ -x "$PY_DSH" ] || die "缺少 DeepSeek Harness 环境 $DSH_ROOT/venv（见 $HARNESS/README.md 的安装一节）"
+find_claude() {
+  if [ -n "${DSV41_CLAUDE_BIN:-}" ]; then
+    [ -x "$DSV41_CLAUDE_BIN" ] || die "DSV41_CLAUDE_BIN 不可执行：$DSV41_CLAUDE_BIN"
+    printf '%s' "$DSV41_CLAUDE_BIN"
+    return 0
+  fi
+  if command -v claude >/dev/null 2>&1; then
+    command -v claude
+    return 0
+  fi
+  if [ -x "$HOME/.local/bin/claude" ]; then
+    printf '%s' "$HOME/.local/bin/claude"
+    return 0
+  fi
+  return 1
+}
+
 [ -x "$PY_ENGINE" ] || die "缺少引擎环境 $ENGINE/.venv"
+
+init_claude_home() {
+  if [ ! -f "$CLAUDE_HOME/.claude.json" ]; then
+    printf '{"hasCompletedOnboarding":true,"theme":"auto"}\n' >"$CLAUDE_HOME/.claude.json"
+  fi
+  if [ ! -f "$CLAUDE_HOME/settings.json" ]; then
+    cat >"$CLAUDE_HOME/settings.json" <<'JSON'
+{
+  "permissions": {
+    "defaultMode": "acceptEdits"
+  },
+  "autoMemoryEnabled": false,
+  "promptSuggestionEnabled": false,
+  "awaySummaryEnabled": false
+}
+JSON
+  fi
+}
+
+build_mcp_config() {
+  local want_web="${DSV41_WEB_SEARCH:-1}" want_browser="${DSV41_BROWSER:-0}"
+  [ "$want_web" = 0 ] && [ "$want_browser" = 0 ] && return 1
+  [ -x "$PY_TOOLS" ] && [ -f "$HARNESS/dsv41_tools.py" ] || return 1
+  local out="$RUN/mcp.json"
+  "$PY_ENGINE" - "$out" "$PY_TOOLS" "$HARNESS/dsv41_tools.py" "$want_web" "$want_browser" "${DSV41_BROWSER_PROFILE:-$CLAUDE_HOME/browser-profile}" <<'PY'
+import json, sys
+out, py, script, want_web, want_browser, profile = sys.argv[1:]
+servers = {}
+if want_web != "0":
+    servers["web"] = {"command": py, "args": [script, "search"]}
+if want_browser == "1":
+    servers["browser"] = {"command": py, "args": [script, "browser"], "env": {"DSV41_BROWSER_PROFILE": profile}}
+if not servers:
+    sys.exit(1)
+with open(out, "w") as f:
+    json.dump({"mcpServers": servers}, f, indent=2)
+PY
+  printf '%s' "$out"
+}
 
 start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
   local mode="${DSV41_MODE:-fast}" cache="${DSV41_CACHE_GB:-}" effort=""
@@ -69,21 +149,19 @@ start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
       --fast) mode=fast ;;
       --cache-gb) cache="$2"; shift ;;
       --cache-gb=*) cache="${1#*=}" ;;
-      --effort) check_effort "${2:-}"; effort="$2"; shift ;;
-      --effort=*) effort="${1#*=}"; check_effort "$effort" ;;
+      --effort) check_server_effort "${2:-}"; effort="$2"; shift ;;
+      --effort=*) effort="${1#*=}"; check_server_effort "$effort" ;;
       *) die "serve: 未知参数 $1" ;;
     esac
     shift
   done
-  # a window past 256K: a smaller expert cache leaves room for the long session's state (2026-12-01, 8K new tokens at
-  # 1M context: 10 GB 90 s vs 16 GB 103 s -- memory pressure; DSV41_LONG_CACHE_GB)
   local ctx="${DSV41_WANT_CONTEXT:-${DSV41_CONTEXT:-262144}}" long_cap="${DSV41_LONG_CACHE_GB:-10}"
   local long=0; [ "$ctx" -gt 262144 ] 2>/dev/null && long=1
   if up; then
     local running running_effort running_cache
-    running="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"
-    running_effort="$(cat "$RUN/server.effort" 2>/dev/null || true)"
-    running_cache="$(cat "$RUN/server.cache_gb" 2>/dev/null || echo 0)"
+    running="$(cat "$RUN/server.mode" 2>/dev/null || cat "$DSH_ROOT/run/server.mode" 2>/dev/null || echo unknown)"
+    running_effort="$(cat "$RUN/server.effort" 2>/dev/null || cat "$DSH_ROOT/run/server.effort" 2>/dev/null || true)"
+    running_cache="$(cat "$RUN/server.cache_gb" 2>/dev/null || cat "$DSH_ROOT/run/server.cache_gb" 2>/dev/null || echo 0)"
     say "模型服务已在运行：${BASE}，$(mode_label "$running")"
     if [ "$long" = 1 ] && [ -z "$cache" ] && awk -v c="$running_cache" -v m="$long_cap" 'BEGIN { exit !(c > m) }'; then
       say "  提示：窗口 ${ctx} 超过 256K，专家缓存 ${long_cap} GB 比现在的 ${running_cache} GB 快约 10%（内存压力小）；要换请运行：dsv41 restart --cache-gb ${long_cap}"
@@ -102,7 +180,7 @@ start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
   else
     local doc; doc="$("$PY_ENGINE" -m deepinfer_mac doctor --model "$MODEL_DIR" 2>&1)" || true
     grep -q "conversion: complete" <<<"$doc" || { say "$doc"; die "doctor 未显示 conversion complete，不能启动推理"; }
-    if [ -z "$cache" ]; then   # doctor's estimate from free memory, kept inside 6-16 GB (long windows: <= DSV41_LONG_CACHE_GB)
+    if [ -z "$cache" ]; then
       cache="$(sed -n 's/.*expert cache would be: \([0-9.]*\) GB.*/\1/p' <<<"$doc" | head -1)"
       local top=16; [ "$long" = 1 ] && top="$long_cap"
       cache="$(awk -v c="${cache:-8}" -v t="$top" 'BEGIN { c = int(c); if (c < 6) c = 6; if (c > t) c = t; print c }')"
@@ -124,7 +202,7 @@ start_server() {   # [--lossless|--fast] [--cache-gb N] [--effort E]
     echo "$pid" >"$RUN/server.pid"; echo "$mode" >"$RUN/server.mode"; echo "$cache" >"$RUN/server.cache_gb"
     if [ -n "$effort" ]; then echo "$effort" >"$RUN/server.effort"; else rm -f "$RUN/server.effort"; fi
     date +%s >"$RUN/server.started"
-    nohup caffeinate -i -w "$pid" >/dev/null 2>&1 &   # no idle sleep while the server runs
+    nohup caffeinate -i -w "$pid" >/dev/null 2>&1 &
     old="$pid"
   fi
   local t0; t0=$(date +%s)
@@ -150,15 +228,19 @@ stop_server() {
   else
     say "模型服务没有运行。"
   fi
-  rm -f "$RUN/server.pid"
+  rm -f "$RUN/server.pid" "$DSH_ROOT/run/server.pid" 2>/dev/null || true
 }
 
 status() {
   local pid; pid="$(server_pid)"
   if up; then
-    local started; started="$(cat "$RUN/server.started" 2>/dev/null || date +%s)"
-    say "模型服务：运行中 ${BASE}，pid ${pid:-?}，$(mode_label "$(cat "$RUN/server.mode" 2>/dev/null)")，专家缓存 $(cat "$RUN/server.cache_gb" 2>/dev/null || echo ?) GB，已运行 $(( ($(date +%s) - started) / 60 )) 分钟"
-    [ -s "$RUN/server.effort" ] && say "  API 请求默认推理强度：$(cat "$RUN/server.effort")"
+    local started mode_f cache_f effort_f
+    started="$(cat "$RUN/server.started" 2>/dev/null || cat "$DSH_ROOT/run/server.started" 2>/dev/null || date +%s)"
+    mode_f="$(cat "$RUN/server.mode" 2>/dev/null || cat "$DSH_ROOT/run/server.mode" 2>/dev/null || echo unknown)"
+    cache_f="$(cat "$RUN/server.cache_gb" 2>/dev/null || cat "$DSH_ROOT/run/server.cache_gb" 2>/dev/null || echo ?)"
+    effort_f="$(cat "$RUN/server.effort" 2>/dev/null || cat "$DSH_ROOT/run/server.effort" 2>/dev/null || true)"
+    say "模型服务：运行中 ${BASE}，pid ${pid:-?}，$(mode_label "$mode_f")，专家缓存 ${cache_f} GB，已运行 $(( ($(date +%s) - started) / 60 )) 分钟"
+    [ -n "$effort_f" ] && say "  API 请求默认推理强度：${effort_f}"
     [ -d "$KV_DIR" ] && say "  会话状态（SSD）：${KV_DIR}，$(du -sh "$KV_DIR" 2>/dev/null | cut -f1)，$(find "$KV_DIR" -name meta.json 2>/dev/null | wc -l | tr -d ' ') 个"
     [ -n "$pid" ] && pid_alive "$pid" && say "  内存（RSS）：$(ps -o rss= -p "$pid" | awk '{printf "%.1f GB", $1/1048576}')"
     say "  上一次请求：$(curl -s --noproxy '*' --max-time 3 "$BASE/stats")"
@@ -167,7 +249,182 @@ status() {
   else
     say "模型服务：未运行（dsv41 serve 启动）"
   fi
-  say "DeepSeek Harness：$("$DSH_ROOT/venv/bin/dsh" --version 2>/dev/null)，DSH_HOME=$DSH_HOME"
+  local cbin=""
+  if cbin="$(find_claude 2>/dev/null)"; then
+    local cver; cver="$("$cbin" --version 2>/dev/null | awk 'NR==1 {print $1}')"
+    say "Agent 前端：Claude Code ${cver}（${cbin}）"
+    say "  配置目录：CLAUDE_CONFIG_DIR=${CLAUDE_HOME}（模型 deepseek-flash，窗口 ${DSV41_CONTEXT:-262144}，默认强度 ${DSV41_EFFORT:-low}，权限 ${DSV41_PERMISSION_MODE:-acceptEdits}）"
+  else
+    say "Agent 前端：未检测到 claude CLI（请安装 Claude Code 或设置 DSV41_CLAUDE_BIN）"
+  fi
+}
+
+run_claude() {
+  local cbin; cbin="$(find_claude)" || die "未找到 claude CLI（请先安装 Claude Code：curl -fsSL https://claude.ai/install.sh | bash）"
+  local sargs=() cargs=()
+  local effort="${DSV41_EFFORT:-low}"
+  local ctx="${DSV41_CONTEXT:-262144}"
+  local has_perm=0 has_tools=0 has_mcp=0 has_bare=0 has_restricted=0 has_exclude_dyn=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lossless|--fast) sargs+=("$1"); export DSV41_MODE_EXPLICIT=1 ;;
+      --cache-gb) sargs+=("$1" "${2:-}"); shift ;;
+      --cache-gb=*) sargs+=("$1") ;;
+      --context) ctx="${2:-}"; shift ;;
+      --context=*) ctx="${1#*=}" ;;
+      --effort) effort="${2:-}"; shift ;;
+      --effort=*) effort="${1#*=}" ;;
+      --read-only) cargs+=(--permission-mode plan); has_perm=1 ;;
+      --full-access) cargs+=(--permission-mode bypassPermissions); has_perm=1 ;;
+      --browser) export DSV41_BROWSER=1 ;;
+      --no-browser) export DSV41_BROWSER=0 ;;
+      --no-web) export DSV41_WEB_SEARCH=0 ;;
+      --permission-mode) cargs+=("$1" "${2:-}"); has_perm=1; shift ;;
+      --permission-mode=*|--dangerously-skip-permissions) cargs+=("$1"); has_perm=1 ;;
+      --tools) cargs+=("$1" "${2:-}"); has_tools=1; shift ;;
+      --tools=*) cargs+=("$1"); has_tools=1 ;;
+      --mcp-config) cargs+=("$1" "${2:-}"); has_mcp=1; shift ;;
+      --mcp-config=*|--strict-mcp-config) cargs+=("$1"); has_mcp=1 ;;
+      --bare) cargs+=("$1"); has_bare=1 ;;
+      --restricted) cargs+=("$1"); has_restricted=1 ;;
+      --exclude-dynamic-system-prompt-sections) cargs+=("$1"); has_exclude_dyn=1 ;;
+      *) cargs+=("$1") ;;
+    esac
+    shift
+  done
+  check_effort "$effort"
+  awk -v n="$ctx" 'BEGIN { exit !(n ~ /^[0-9]+$/ && n >= 16384 && n <= 1048576) }' || die "--context 必须是 16384–1048576 之间的整数（收到：${ctx}）"
+  export DSV41_WANT_CONTEXT="$ctx"
+  start_server ${sargs[@]+"${sargs[@]}"}
+  init_claude_home
+
+  local auto_compact="${DSV41_AUTO_COMPACT:-$(( ctx * 80 / 100 ))}"
+  local max_out="${DSV41_MAX_TOKENS:-16384}"
+  local api_key="${DSV41_API_KEY:-local}"
+
+  unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+        CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD \
+        CLAUDE_CODE_USE_MANTLE ANTHROPIC_CUSTOM_HEADERS
+  export CLAUDE_CONFIG_DIR="$CLAUDE_HOME"
+  export ANTHROPIC_BASE_URL="$BASE"
+  if [ "$has_bare" = 1 ]; then
+    export ANTHROPIC_API_KEY="$api_key"
+    unset ANTHROPIC_AUTH_TOKEN
+  else
+    export ANTHROPIC_AUTH_TOKEN="$api_key"
+    unset ANTHROPIC_API_KEY
+  fi
+  export ANTHROPIC_MODEL="${DSV41_MODEL_NAME:-deepseek-flash}"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$ANTHROPIC_MODEL"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$ANTHROPIC_MODEL"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$ANTHROPIC_MODEL"
+  export ANTHROPIC_DEFAULT_FABLE_MODEL="$ANTHROPIC_MODEL"
+  export CLAUDE_CODE_SUBAGENT_MODEL="$ANTHROPIC_MODEL"
+  export CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1
+
+  export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$ctx"
+  export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$auto_compact"
+  export CLAUDE_CODE_MAX_OUTPUT_TOKENS="$max_out"
+  unset CLAUDE_CODE_DISABLE_1M_CONTEXT
+
+  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  export DISABLE_TELEMETRY=1
+  export DISABLE_ERROR_REPORTING=1
+  export DISABLE_AUTOUPDATER=1
+  export DISABLE_COST_WARNINGS=1
+  export DISABLE_FEEDBACK_COMMAND=1
+  export DISABLE_LOGIN_COMMAND=1
+  export DISABLE_LOGOUT_COMMAND=1
+  export DISABLE_UPGRADE_COMMAND=1
+  export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
+  export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false
+  export CLAUDE_CODE_ENABLE_AWAY_SUMMARY=0
+  export CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES=1
+  export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
+  export CLAUDE_CODE_ATTRIBUTION_HEADER=0
+  export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
+  export CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1
+  export CLAUDE_CODE_DISABLE_ARTIFACT=1
+  export CLAUDE_CODE_DISABLE_CRON=1
+  export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
+  export ENABLE_CLAUDEAI_MCP_SERVERS=false
+  export ENABLE_TOOL_SEARCH=false
+  export CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT="${DSV41_SIMPLE_PROMPT:-1}"
+  export CLAUDE_CODE_RESUME_HINT_COMMAND="dsv41"
+
+  export API_TIMEOUT_MS="${DSV41_API_TIMEOUT_MS:-1800000}"
+  export API_FORCE_IDLE_TIMEOUT=0
+  export CLAUDE_ENABLE_BYTE_WATCHDOG=0
+  export CLAUDE_ENABLE_STREAM_WATCHDOG=0
+
+  local extra=()
+  if [ "$effort" = off ]; then
+    export CLAUDE_CODE_DISABLE_THINKING=1
+    export CLAUDE_CODE_EXTRA_BODY='{"thinking":{"type":"disabled"},"output_config":{"effort":"none"}}'
+  else
+    unset CLAUDE_CODE_DISABLE_THINKING CLAUDE_CODE_EXTRA_BODY
+    extra+=(--effort "$effort")
+  fi
+
+  if [ "$has_perm" = 0 ]; then
+    extra+=(--permission-mode "${DSV41_PERMISSION_MODE:-acceptEdits}")
+  fi
+
+  if [ "$has_tools" = 0 ] && [ "$has_bare" = 0 ] && [ "$has_restricted" = 0 ]; then
+    local tools="${DSV41_CLAUDE_TOOLS:-Bash,Read,Edit,Write,Glob,Grep,WebFetch}"
+    [ -n "$tools" ] && extra+=(--tools "$tools")
+  fi
+
+  if [ "$has_bare" = 0 ] && [ "$has_exclude_dyn" = 0 ]; then
+    extra+=(--exclude-dynamic-system-prompt-sections)
+  fi
+
+  if [ "$has_bare" = 0 ] && [ "${DSV41_APPEND_PROMPT:-1}" != 0 ]; then
+    extra+=(--append-system-prompt "Running on a local DeepSeek-V4.1-Flash model with a ${max_out}-token per-step output limit. When writing or editing files longer than ~300 lines, split changes into smaller sequential edits so tool calls are never truncated.")
+  fi
+
+  if [ "$has_mcp" = 0 ] && [ "$has_bare" = 0 ]; then
+    local mcp_file=""
+    if mcp_file="$(build_mcp_config 2>/dev/null)"; then
+      extra+=(--mcp-config "$mcp_file")
+    fi
+  fi
+
+  exec "$cbin" ${extra[@]+"${extra[@]}"} ${cargs[@]+"${cargs[@]}"}
+}
+
+run_legacy_dsh() {
+  local sub="$1"; shift
+  [ -x "$PY_DSH" ] || die "未安装旧版 DeepSeek Harness 环境 $DSH_ROOT/venv（默认已切换为 Claude Code：直接运行 dsv41）"
+  export DSH_HOME="${DSH_HOME:-$DSH_ROOT/home}"
+  export DSV41_MEDIA_DIR="${DSV41_MEDIA_DIR:-$DSH_ROOT/media}"
+  export DEEPSEEK_BASE_URL="$BASE"
+  export DEEPSEEK_API_KEY="${DEEPSEEK_API_KEY_LOCAL:-local}"
+  export DSH_TELEMETRY_MODE=DISABLED
+  local sargs=() rest=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --lossless|--fast) sargs+=("$1"); export DSV41_MODE_EXPLICIT=1 ;;
+      --cache-gb) sargs+=("$1" "${2:-}"); shift ;;
+      --cache-gb=*) sargs+=("$1") ;;
+      --effort) check_server_effort "${2:-}"; export DSV41_EFFORT="$2"; shift ;;
+      --effort=*) check_server_effort "${1#*=}"; export DSV41_EFFORT="${1#*=}" ;;
+      --context) rest+=("$1" "${2:-}"); export DSV41_WANT_CONTEXT="${2:-}"; shift ;;
+      --context=*) rest+=("$1"); export DSV41_WANT_CONTEXT="${1#*=}" ;;
+      *) rest+=("$1") ;;
+    esac
+    shift
+  done
+  start_server ${sargs[@]+"${sargs[@]}"}
+  if [ "$sub" = web ]; then
+    export DSV41_CONTEXT="${DSV41_CONTEXT:-262144}" DSV41_MAX_TOKENS="${DSV41_MAX_TOKENS:-16384}"
+    export DSH_HOME="${DSV41_WEB_HOME:-$DSH_ROOT/home-web}"
+    export DSV41_EFFORT="${DSV41_EFFORT:-low}"
+    say "DeepSeek Harness Web UI（旧版可选入口，推理强度默认 ${DSV41_EFFORT}）：工作目录 $(pwd)；Ctrl+C 退出"
+    exec "$DSH_ROOT/venv/bin/dsh" web --patch "$HARNESS/patches/web.local.yml" ${rest[@]+"${rest[@]}"}
+  fi
+  export DSV41_SERVER_MODE="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"
+  exec "$PY_DSH" "$HARNESS/dsv41_term.py" ${rest[@]+"${rest[@]}"}
 }
 
 cmd="${1:-chat}"
@@ -175,50 +432,22 @@ case "$cmd" in
   -*) cmd=chat ;;
   *) shift || true ;;
 esac
-split_server_args() {   # server flags -> sargs[], --effort -> DSV41_EFFORT, everything else -> rest[]
-  sargs=(); rest=()
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --lossless|--fast) sargs+=("$1"); export DSV41_MODE_EXPLICIT=1 ;;
-      --cache-gb) sargs+=("$1" "${2:-}"); shift ;;
-      --cache-gb=*) sargs+=("$1") ;;
-      --effort) check_effort "${2:-}"; export DSV41_EFFORT="$2"; shift ;;
-      --effort=*) check_effort "${1#*=}"; export DSV41_EFFORT="${1#*=}" ;;
-      --context) rest+=("$1" "${2:-}"); export DSV41_WANT_CONTEXT="${2:-}"; shift ;;  # the agent's; sizes the cache
-      --context=*) rest+=("$1"); export DSV41_WANT_CONTEXT="${1#*=}" ;;
-      *) rest+=("$1") ;;
-    esac
-    shift
-  done
-  if [ -n "${DSV41_EFFORT:-}" ]; then check_effort "$DSV41_EFFORT"; fi
-}
 
 case "$cmd" in
-  chat)
-    split_server_args "$@"
-    start_server ${sargs[@]+"${sargs[@]}"}
-    export DSV41_SERVER_MODE="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"
-    exec "$PY_DSH" "$HARNESS/dsv41_term.py" ${rest[@]+"${rest[@]}"}
-    ;;
-  web)
-    split_server_args "$@"
-    start_server ${sargs[@]+"${sargs[@]}"}
-    set -- ${rest[@]+"${rest[@]}"}
-    export DSV41_CONTEXT="${DSV41_CONTEXT:-262144}" DSV41_MAX_TOKENS="${DSV41_MAX_TOKENS:-16384}"
-    # its own home: the web profile stores sessions zstd-compressed and refuses to start on a root
-    # that holds the terminal agent's plain .jsonl sessions
-    export DSH_HOME="${DSV41_WEB_HOME:-$DSH_ROOT/home-web}"
-    export DSV41_EFFORT="${DSV41_EFFORT:-low}"
-    say "DeepSeek Harness Web UI（默认 Minimal agent，推理强度默认 ${DSV41_EFFORT}）：工作目录 $(pwd)，打开下面带 token 的地址；Ctrl+C 退出"
-    exec "$DSH_ROOT/venv/bin/dsh" web --patch "$HARNESS/patches/web.local.yml" "$@"
-    ;;
+  chat)    run_claude "$@" ;;
   serve)   [ $# -gt 0 ] && export DSV41_MODE_EXPLICIT=1; start_server "$@" ;;
   stop)    stop_server ;;
   restart) stop_server || true; DSV41_MODE_EXPLICIT=1 start_server "$@" ;;
   status)  status ;;
-  media-install) exec bash "$HARNESS/install_media.sh" "$DSV41_MEDIA_DIR" ;;
   log|logs) exec tail -n 50 -f "$RUN/server.log" ;;
-  test)    start_server; export DSV41_SERVER_MODE="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"; exec "$PY_DSH" "$HARNESS/test_dsv41_harness.py" "$@" ;;
+  test)
+    start_server
+    export DSV41_SERVER_MODE="$(cat "$RUN/server.mode" 2>/dev/null || echo unknown)"
+    exec "$PY_ENGINE" "$HARNESS/test_dsv41_claude.py" "$@"
+    ;;
+  dsh)     run_legacy_dsh dsh "$@" ;;
+  web)     run_legacy_dsh web "$@" ;;
+  media-install) exec bash "$HARNESS/install_media.sh" "${DSV41_MEDIA_DIR:-$DSH_ROOT/media}" ;;
   help|-h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$self" ;;
   *) die "未知命令 ${cmd}（dsv41 help）" ;;
 esac
