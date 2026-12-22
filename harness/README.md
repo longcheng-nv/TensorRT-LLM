@@ -1,6 +1,6 @@
 # dsv41：在 Mac 终端里用 Claude Code 驱动本地 DeepSeek-V4.1-Flash
 
-使用报告（当前配置、用法、速度、长上下文、限制，2026-12-01）：[`mac-deploy-tests/DSV41_USAGE_REPORT.html`](../mac-deploy-tests/DSV41_USAGE_REPORT.html)。完整报告（架构、性能、测试、限制，2026-11-24）：[`mac-deploy-tests/DSV41_MAC_REPORT.html`](../mac-deploy-tests/DSV41_MAC_REPORT.html)。
+使用报告与完整指南（263.77 GiB 压缩版 + Claude Code 配置、用法、速度、长上下文、验收与限制，2026-12-22）：[`mac-deploy-tests/DSV41_USAGE_REPORT.html`](../mac-deploy-tests/DSV41_USAGE_REPORT.html)。历史架构总报告（2026-11-24）：[`mac-deploy-tests/DSV41_MAC_REPORT.html`](../mac-deploy-tests/DSV41_MAC_REPORT.html)。
 
 一条命令：`dsv41`。它会先确认本地模型服务在跑（没跑就在后台启动），然后在**当前目录**启动 **Claude Code**（`claude`），指向本机 `DeepInfer-Mac` 的 Anthropic Messages 兼容端点（`http://127.0.0.1:8000`），使用独立的 `CLAUDE_CONFIG_DIR=~/Models/claude-code`（完全不影响你日常云端 `~/.claude` 配置）。
 
