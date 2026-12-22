@@ -11,7 +11,15 @@ from deepinfer_mac.model.engram import RemoteEngramTable, SSDEngramTable
 root = Path(os.environ.get("DSV41_MODEL", os.path.expanduser("~/Models/dsv41-mac"))).expanduser()
 lay = json.loads((root / "layout.json").read_text())["engram"]
 cfg = json.loads((root / "inference_config.json").read_text())
-local = SSDEngramTable(root, cfg["engram_layer_ids"], dim=lay["dim"], bits=lay["bits"], group=lay.get("group", 64))
+local = SSDEngramTable(
+    root,
+    cfg["engram_layer_ids"],
+    dim=lay["dim"],
+    bits=lay["bits"],
+    group=lay.get("group", 64),
+    fmt=lay.get("format", "affine"),
+    codebooks=lay.get("codebooks"),
+)
 remote = RemoteEngramTable()
 rng = np.random.default_rng(0)
 worst = 0.0
@@ -25,6 +33,7 @@ for layer, rows in zip(cfg["engram_layer_ids"], cfg["engram_num_embeddings"]):
         raise ValueError(f"non-finite Engram check for layer {layer}")
     worst = max(worst, rel.max())
     print(f"layer {layer}: 200 rows | mean rel err {rel.mean():.4f}, max {rel.max():.4f} | min cos {cos.min():.4f}")
-print("ENGRAM CHECK", "OK" if worst < 0.05 else "FAILED")
-if worst >= 0.05:
+limit = 0.05 if lay.get("format", "affine") == "affine" else (0.08 if lay["bits"] >= 3 else 0.16)
+print("ENGRAM CHECK", "OK" if worst < limit else "FAILED")
+if worst >= limit:
     raise SystemExit(1)

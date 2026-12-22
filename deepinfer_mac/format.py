@@ -72,6 +72,20 @@ ENGRAM_BITS = 4
 ENGRAM_GROUP = 32  # g32 + clipping search (other V4.1 ports: plain g64 4-bit costs +7.3% divergence)
 ENGRAM_ROW = ENGRAM_DIM * ENGRAM_BITS // 8 + 2 * (ENGRAM_DIM // ENGRAM_GROUP) * 2  # 160
 
+EMBED_Q8_GROUP = 64
+
+
+def embed_q8_row_bytes(dim: int = DIM, group: int = EMBED_Q8_GROUP) -> int:
+    """Symmetric int8 per-group embedding row: `dim` int8 codes + `dim // group` fp16 scales."""
+    assert dim % group == 0
+    return dim + (dim // group) * 2
+
+
+def engram_codebook_row_bytes(dim: int = ENGRAM_DIM, bits: int = 3, group: int = ENGRAM_DIM) -> int:
+    """1D codebook engram row: `dim * bits // 8` packed codes + `dim // group` fp16 RMS scales."""
+    assert dim % group == 0 and (dim * bits) % 8 == 0
+    return dim * bits // 8 + (dim // group) * 2
+
 
 # Index-source layers (their indexer picks what every following layer attends to) and the decoder
 # band 20-38 carry the most weight for output quality (rapid-mlx's per-layer KL study; a 2-bit index

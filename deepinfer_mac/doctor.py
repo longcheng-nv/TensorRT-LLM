@@ -33,14 +33,21 @@ def check_outputs(root: Path) -> None:
     """Check file coverage and raw array lengths without loading any model weights."""
     inf = json.loads((root / "inference_config.json").read_bytes())
     layout = json.loads((root / "layout.json").read_bytes())
-    files = {"embed.bf16": inf["vocab_size"] * inf["dim"] * 2}
+    emb = layout.get("embed", {"format": "bf16"})
+    if emb.get("format", "bf16") == "q8":
+        files = {"embed.q8": inf["vocab_size"] * emb["row_bytes"]}
+    else:
+        files = {"embed.bf16": inf["vocab_size"] * inf["dim"] * 2}
     for layer, rows in zip(inf["engram_layer_ids"], inf["engram_num_embeddings"], strict=True):
         files[f"engram/L{layer:02d}.bin"] = rows * layout["engram"]["row_bytes"]
-    for prefix, layers, experts in (("L", inf["n_layers"], inf["n_routed_experts"]),
-                                    ("M", inf["n_mtp_layers"], inf["dspark_n_routed_experts"])):
-        for i in range(layers):
-            name = f"L{i:02d}" if prefix == "L" else f"M{i}"
-            files[f"experts/{name}.bin"] = experts * layout["experts"][name]["stride"]
+    for i in range(inf["n_layers"]):
+        name = f"L{i:02d}"
+        files[f"experts/{name}.bin"] = inf["n_routed_experts"] * layout["experts"][name]["stride"]
+        files[f"dense/{name}.safetensors"] = None
+    for i in range(inf["n_mtp_layers"]):
+        name = f"M{i}"
+        if name in layout["experts"]:
+            files[f"experts/{name}.bin"] = inf["dspark_n_routed_experts"] * layout["experts"][name]["stride"]
             files[f"dense/{name}.safetensors"] = None
     for name in ("dense/globals.safetensors", "vision.safetensors", "tokenizer.json",
                  "tokenizer_config.json", "config.json", "encoding.py"):

@@ -146,14 +146,78 @@ class MemoryEngramTable:
         return self.tables[layer_id][mx.array(ids.astype(np.int64))]
 
 
+def pack_codebook_codes(codes: np.ndarray, bits: int) -> np.ndarray:
+    """Pack integer codebook indices [N, D] in [0, 2^bits-1] into uint8 bytes [N, D*bits//8]."""
+    n, d = codes.shape
+    c = codes.astype(np.uint32, copy=False)
+    if bits == 2:
+        c = c.reshape(n, d // 4, 4)
+        return (c[..., 0] | (c[..., 1] << 2) | (c[..., 2] << 4) | (c[..., 3] << 6)).astype(np.uint8)
+    if bits == 3:
+        # 8 codes -> 24 bits -> 3 little-endian bytes
+        c = c.reshape(n, d // 8, 8)
+        w = (
+            c[..., 0]
+            | (c[..., 1] << 3)
+            | (c[..., 2] << 6)
+            | (c[..., 3] << 9)
+            | (c[..., 4] << 12)
+            | (c[..., 5] << 15)
+            | (c[..., 6] << 18)
+            | (c[..., 7] << 21)
+        )
+        out = np.empty((n, d // 8, 3), dtype=np.uint8)
+        out[..., 0] = w & 0xFF
+        out[..., 1] = (w >> 8) & 0xFF
+        out[..., 2] = (w >> 16) & 0xFF
+        return out.reshape(n, d * 3 // 8)
+    if bits == 4:
+        c = c.reshape(n, d // 2, 2)
+        return (c[..., 0] | (c[..., 1] << 4)).astype(np.uint8)
+    raise ValueError(f"unsupported codebook bits: {bits}")
+
+
+def unpack_codebook_codes(buf: np.ndarray, bits: int, dim: int) -> np.ndarray:
+    """Unpack uint8 bytes [N, dim*bits//8] into integer codebook indices [N, dim]."""
+    n = buf.shape[0]
+    if bits == 2:
+        b = buf.reshape(n, dim // 4)
+        out = np.empty((n, dim // 4, 4), dtype=np.uint8)
+        out[..., 0] = b & 3
+        out[..., 1] = (b >> 2) & 3
+        out[..., 2] = (b >> 4) & 3
+        out[..., 3] = (b >> 6) & 3
+        return out.reshape(n, dim)
+    if bits == 3:
+        b = buf.reshape(n, dim // 8, 3).astype(np.uint32)
+        w = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16)
+        out = np.empty((n, dim // 8, 8), dtype=np.uint8)
+        for j in range(8):
+            out[..., j] = (w >> (3 * j)) & 7
+        return out.reshape(n, dim)
+    if bits == 4:
+        b = buf.reshape(n, dim // 2)
+        out = np.empty((n, dim // 2, 2), dtype=np.uint8)
+        out[..., 0] = b & 0xF
+        out[..., 1] = (b >> 4) & 0xF
+        return out.reshape(n, dim)
+    raise ValueError(f"unsupported codebook bits: {bits}")
+
+
 class SSDEngramTable:
-    """The converted 4-bit tables on SSD: fixed-size rows read with parallel preads on F_NOCACHE
+    """Converted Engram tables on SSD: fixed-size rows read with parallel preads on F_NOCACHE
     descriptors (no read-ahead or page-cache pollution on a 24 GB machine), behind a small LRU of
-    recently used rows -- n-grams repeat, and a row is only ~160 bytes. Each position needs
-    (n-1) * heads = 24 rows per engram layer."""
+    recently used rows -- n-grams repeat, and a row is only ~66-160 bytes. Each position needs
+    (n-1) * heads = 24 rows per engram layer.
+
+    Supports two formats via `fmt`:
+      * "affine": MLX 4-bit affine g32 (packed codes + bf16 scales + bf16 biases)
+      * "codebook_1d": 2/3/4-bit Lloyd-Max 1D codebook + per-group fp16 RMS scales
+    """
 
     def __init__(self, root: Path, layer_ids, dim: int = F.ENGRAM_DIM, bits: int = F.ENGRAM_BITS,
-                 group: int = F.ENGRAM_GROUP, threads: int = 16, cache_rows: int = 1 << 20):
+                 group: int = F.ENGRAM_GROUP, threads: int = 16, cache_rows: int = 1 << 20,
+                 fmt: str = "affine", codebooks: dict | None = None):
         import fcntl
         from collections import OrderedDict
 
@@ -163,9 +227,21 @@ class SSDEngramTable:
             fcntl.fcntl(fd, 48, 1)  # F_NOCACHE
             self.fds[l] = fd
         self.pool = ThreadPoolExecutor(threads, thread_name_prefix="engram-io")
-        self.dim, self.bits, self.group = dim, bits, group
+        self.dim, self.bits, self.group, self.fmt = dim, bits, group, fmt
         self.qbytes = dim * bits // 8
-        self.row = self.qbytes + 2 * (dim // group) * 2
+        if fmt == "affine":
+            self.row = self.qbytes + 2 * (dim // group) * 2
+            self.codebooks = None
+        elif fmt == "codebook_1d":
+            self.row = F.engram_codebook_row_bytes(dim, bits, group)
+            if not codebooks:
+                raise ValueError("codebook_1d engram format requires codebooks in layout.json")
+            self.codebooks = {int(k): np.asarray(v, dtype=np.float32) for k, v in codebooks.items()}
+            for l in layer_ids:
+                if l not in self.codebooks or self.codebooks[l].shape != (1 << bits,):
+                    raise ValueError(f"bad codebook for engram layer {l}")
+        else:
+            raise ValueError(f"unknown engram format: {fmt}")
         self.cache: OrderedDict = OrderedDict()
         self.cache_rows = cache_rows
 
@@ -216,10 +292,16 @@ class SSDEngramTable:
             while len(self.cache) > self.cache_rows:
                 self.cache.popitem(last=False)
         g, qb = self.dim // self.group, self.qbytes
-        q = mx.array(raw[:, :qb].copy()).view(mx.uint32)
-        s = mx.array(raw[:, qb : qb + 2 * g].copy()).view(mx.bfloat16)
-        b = mx.array(raw[:, qb + 2 * g :].copy()).view(mx.bfloat16)
-        rows = mx.dequantize(q, s, b, group_size=self.group, bits=self.bits)
+        if self.fmt == "codebook_1d":
+            codes = unpack_codebook_codes(raw[:, :qb], self.bits, self.dim)
+            rms = raw[:, qb:].copy().view(np.float16).astype(np.float32).reshape(-1, g, 1)
+            vals = (self.codebooks[layer_id][codes].reshape(-1, g, self.group) * rms).reshape(-1, self.dim)
+            rows = mx.array(vals).astype(mx.bfloat16)
+        else:
+            q = mx.array(raw[:, :qb].copy()).view(mx.uint32)
+            s = mx.array(raw[:, qb : qb + 2 * g].copy()).view(mx.bfloat16)
+            b = mx.array(raw[:, qb + 2 * g :].copy()).view(mx.bfloat16)
+            rows = mx.dequantize(q, s, b, group_size=self.group, bits=self.bits)
         return rows[mx.array(inv.astype(np.int32))].reshape(*ids.shape, self.dim)
 
 

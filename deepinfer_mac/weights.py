@@ -59,8 +59,26 @@ class DiskWeights:
                 print(f"[weights] engram tables {n_eg}/{total} converted: reading rows from the Hub meanwhile", flush=True)
                 self.engram = RemoteEngramTable()
             else:
-                self.engram = SSDEngramTable(root, engram_layers, dim=eg.get("dim", 256), bits=eg.get("bits", 4), group=eg.get("group", 64))
-        self._embed = np.memmap(root / "embed.bf16", dtype=np.uint16, mode="r").reshape(-1, dim)
+                self.engram = SSDEngramTable(
+                    root,
+                    engram_layers,
+                    dim=eg.get("dim", 256),
+                    bits=eg.get("bits", 4),
+                    group=eg.get("group", 64),
+                    fmt=eg.get("format", "affine"),
+                    codebooks=eg.get("codebooks"),
+                )
+        emb = layout.get("embed", {"format": "bf16"})
+        self._embed_fmt = emb.get("format", "bf16")
+        self._embed_dim = dim
+        if self._embed_fmt == "q8":
+            self._embed_group = int(emb.get("group", 64))
+            row_b = int(emb.get("row_bytes", dim + (dim // self._embed_group) * 2))
+            self._embed = np.memmap(root / "embed.q8", dtype=np.uint8, mode="r").reshape(-1, row_b)
+        elif self._embed_fmt == "bf16":
+            self._embed = np.memmap(root / "embed.bf16", dtype=np.uint16, mode="r").reshape(-1, dim)
+        else:
+            raise ValueError(f"unknown embed format: {self._embed_fmt}")
 
     def layer(self, i: int) -> dict:
         return mx.load(str(self.root / "dense" / f"L{i:02d}.safetensors"))
@@ -77,4 +95,10 @@ class DiskWeights:
         )
 
     def embed(self, ids: np.ndarray) -> mx.array:
+        if self._embed_fmt == "q8":
+            raw = np.ascontiguousarray(self._embed[ids])
+            d, g = self._embed_dim, self._embed_group
+            q = raw[..., :d].view(np.int8).astype(np.float32).reshape(*ids.shape, d // g, g)
+            s = raw[..., d:].copy().view(np.float16).astype(np.float32).reshape(*ids.shape, d // g, 1)
+            return mx.array((q * s).reshape(*ids.shape, d)).astype(mx.bfloat16)
         return mx.array(np.ascontiguousarray(self._embed[ids])).view(mx.bfloat16)
